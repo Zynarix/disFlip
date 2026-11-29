@@ -98,7 +98,61 @@ function json.array(t) return setmetatable(t or {}, ARR_MT) end
 
 local escapes = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ["\b"] = "\\b", ["\f"] = "\\f" }
 
+-- Replace every invalid UTF-8 sequence (a half cut character, stray continuation
+-- bytes, overlong forms, surrogates, code points above U+10FFFF) by U+FFFD.
+-- Discord answers HTTP 400 to a body that is not valid UTF-8, and strings coming from
+-- the game (player names, chat text cut by byte) are not guaranteed to be valid.
+local REPLACEMENT = "\239\191\189"
+
+local function sanitizeUtf8(s)
+    if not s:find("[\128-\255]") then return s end
+    local out, n, i, len = {}, 0, 1, #s
+    local from = 1 -- start of the pending valid run
+    while i <= len do
+        local b = s:byte(i)
+        local size = 1
+        if b >= 128 then
+            local b2 = s:byte(i + 1)
+            local ok = false
+            if b >= 194 and b <= 223 then
+                size, ok = 2, b2 ~= nil and b2 >= 128 and b2 <= 191
+            elseif b >= 224 and b <= 239 then
+                local b3 = s:byte(i + 2)
+                size = 3
+                if b2 and b3 and b3 >= 128 and b3 <= 191 then
+                    if b == 224 then ok = b2 >= 160 and b2 <= 191        -- no overlong forms
+                    elseif b == 237 then ok = b2 >= 128 and b2 <= 159    -- no surrogates
+                    else ok = b2 >= 128 and b2 <= 191 end
+                end
+            elseif b >= 240 and b <= 244 then
+                local b3, b4 = s:byte(i + 2), s:byte(i + 3)
+                size = 4
+                if b2 and b3 and b4 and b3 >= 128 and b3 <= 191 and b4 >= 128 and b4 <= 191 then
+                    if b == 240 then ok = b2 >= 144 and b2 <= 191        -- no overlong forms
+                    elseif b == 244 then ok = b2 >= 128 and b2 <= 143    -- up to U+10FFFF
+                    else ok = b2 >= 128 and b2 <= 191 end
+                end
+            end
+            if not ok then
+                -- one replacement character per invalid byte, resume right after it
+                if i > from then n = n + 1; out[n] = s:sub(from, i - 1) end
+                n = n + 1; out[n] = REPLACEMENT
+                i = i + 1
+                from = i
+                size = 0
+            end
+        end
+        i = i + size
+    end
+    if n == 0 then return s end
+    if from <= len then n = n + 1; out[n] = s:sub(from) end
+    return table.concat(out)
+end
+
+disFlip.sanitizeUtf8 = sanitizeUtf8
+
 local function encodeString(s)
+    s = sanitizeUtf8(s)
     return '"' .. s:gsub('[%c"\\]', function(c)
         return escapes[c] or string.format("\\u%04x", c:byte())
     end) .. '"'
