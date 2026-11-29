@@ -1523,6 +1523,12 @@ local function toPayload(p)
         out.embeds = out.embeds or { out.embed }
         out.embed = nil
     end
+    -- escape_mentions = true: nobody is pinged by text in this message
+    if out.escape_mentions then
+        if type(out.content) == "string" then out.content = disFlip.escapeMentions(out.content) end
+        if out.allowed_mentions == nil then out.allowed_mentions = disFlip.noMentions end
+        out.escape_mentions = nil
+    end
     if out.allowed_mentions == nil and disFlip.defaultAllowedMentions then
         out.allowed_mentions = disFlip.defaultAllowedMentions
     end
@@ -3010,6 +3016,220 @@ function disFlip.startGateway(token, ints, opts)
 end
 
 disFlip.Gateway = Gateway
+
+----------------------------------------------------------------------
+-- Event objects: message:Reply(), member:Kick() ...
+-- They are the plain event data (every Discord field is still there) with methods
+-- added, so old code that reads msg.content keeps working.
+----------------------------------------------------------------------
+
+local objectTokens = setmetatable({}, { __mode = "k" }) -- object -> bot token (kept out of the data)
+
+local function tokenOf(obj)
+    local t = objectTokens[obj]
+    if not t then error("this object is not bound to a bot token", 3) end
+    return t
+end
+
+local Message = {}
+Message.__index = Message
+local Member = {}
+Member.__index = Member
+local Reaction = {}
+Reaction.__index = Reaction
+
+local function bind(mt, token, data)
+    if type(data) ~= "table" then return data end
+    local obj = setmetatable(copy(data), mt)
+    objectTokens[obj] = token
+    return obj
+end
+
+-- Wrap a MESSAGE_CREATE / MESSAGE_UPDATE payload.
+function disFlip.wrapMessage(token, data) return bind(Message, token, data) end
+-- Wrap a GUILD_MEMBER_ADD / GUILD_MEMBER_UPDATE payload (the member with guild_id).
+function disFlip.wrapMember(token, data) return bind(Member, token, data) end
+-- Wrap a MESSAGE_REACTION_ADD / MESSAGE_REACTION_REMOVE payload.
+function disFlip.wrapReaction(token, data) return bind(Reaction, token, data) end
+
+-- Reply in the same channel as a reply (shows the quoted message). payload: string or table.
+-- Replies never ping the author unless payload.mention_author = true.
+function Message:Reply(payload, callback)
+    local p = payload
+    if type(p) == "string" or type(p) == "number" then p = { content = tostring(p) } else p = copy(p) end
+    if p.mention_author == nil then p.mention_author = false end
+    return disFlip.replyMessage(tokenOf(self), self.channel_id, self.id, p, callback)
+end
+-- Message in the same channel without quoting.
+function Message:Send(payload, callback)
+    return disFlip.sendMessageEx(tokenOf(self), self.channel_id, payload, callback)
+end
+function Message:Edit(payload, callback)
+    return disFlip.editMessage(tokenOf(self), self.channel_id, self.id, payload, callback)
+end
+function Message:Delete(reason, callback)
+    return disFlip.deleteMessage(tokenOf(self), self.channel_id, self.id, reason, callback)
+end
+function Message:React(emoji, callback)
+    return disFlip.addReaction(tokenOf(self), self.channel_id, self.id, emoji, callback)
+end
+function Message:Unreact(emoji, callback)
+    return disFlip.removeReaction(tokenOf(self), self.channel_id, self.id, emoji, callback)
+end
+function Message:Pin(reason, callback)
+    return disFlip.pinMessage(tokenOf(self), self.channel_id, self.id, reason, callback)
+end
+function Message:Unpin(reason, callback)
+    return disFlip.unpinMessage(tokenOf(self), self.channel_id, self.id, reason, callback)
+end
+function Message:Crosspost(callback)
+    return disFlip.crosspostMessage(tokenOf(self), self.channel_id, self.id, callback)
+end
+-- Thread on this message. opts: a name or { name, auto_archive_duration, reason }
+function Message:StartThread(opts, callback)
+    return disFlip.startThreadFromMessage(tokenOf(self), self.channel_id, self.id, opts, callback)
+end
+function Message:Typing(callback)
+    return disFlip.triggerTyping(tokenOf(self), self.channel_id, callback)
+end
+-- Send a DM to the author
+function Message:DMAuthor(payload, callback)
+    if not (self.author and self.author.id) then
+        if callback then callback(false, { message = "message has no author" }, 0) end
+        return
+    end
+    return disFlip.sendDM(tokenOf(self), self.author.id, payload, callback)
+end
+function Message:IsBot() return self.author ~= nil and self.author.bot == true end
+function Message:IsDM() return self.guild_id == nil end
+-- Is the user (id string, default: anybody) mentioned?
+function Message:Mentions(userId)
+    for _, u in ipairs(self.mentions or {}) do
+        if userId == nil or u.id == tostring(userId) then return true end
+    end
+    return false
+end
+-- msg:Command("!") for "!ban 123 spam" -> "ban", { "123", "spam" }, "123 spam".
+-- Returns nil if the content has no such prefix.
+function Message:Command(prefix)
+    prefix = prefix or "!"
+    local c = self.content or ""
+    if c:sub(1, #prefix) ~= prefix then return nil end
+    local rest = c:sub(#prefix + 1)
+    local name, args = rest:match("^(%S+)%s*(.*)$")
+    if not name then return nil end
+    local list = {}
+    for word in args:gmatch("%S+") do list[#list + 1] = word end
+    return name:lower(), list, args
+end
+-- Unix time (seconds) the message was created at
+function Message:CreatedAt() return disFlip.snowflakeToTimestamp(self.id) end
+-- Link to the message
+function Message:Link()
+    return "https://discord.com/channels/" .. tostring(self.guild_id or "@me") .. "/" .. tostring(self.channel_id) .. "/" .. tostring(self.id)
+end
+
+function Member:UserId() return self.user and self.user.id end
+function Member:Mention() return disFlip.mentionUser(self:UserId()) end
+function Member:SendDM(payload, callback)
+    return disFlip.sendDM(tokenOf(self), self:UserId(), payload, callback)
+end
+function Member:Kick(reason, callback)
+    return disFlip.kickMember(tokenOf(self), self.guild_id, self:UserId(), reason, callback)
+end
+function Member:Ban(opts, callback)
+    return disFlip.banMember(tokenOf(self), self.guild_id, self:UserId(), opts, callback)
+end
+function Member:AddRole(role, reason, callback)
+    return disFlip.addRole(tokenOf(self), self.guild_id, self:UserId(), role, reason, callback)
+end
+function Member:RemoveRole(role, reason, callback)
+    return disFlip.removeRole(tokenOf(self), self.guild_id, self:UserId(), role, reason, callback)
+end
+function Member:Timeout(seconds, reason, callback)
+    return disFlip.timeoutMember(tokenOf(self), self.guild_id, self:UserId(), seconds, reason, callback)
+end
+function Member:SetNickname(nick, reason, callback)
+    return disFlip.setNickname(tokenOf(self), self.guild_id, self:UserId(), nick, reason, callback)
+end
+
+-- the emoji as the reaction endpoints want it: a unicode emoji or "name:id"
+function Reaction:EmojiString()
+    local e = self.emoji
+    if not e then return nil end
+    if e.id then return tostring(e.name) .. ":" .. tostring(e.id) end
+    return e.name
+end
+function Reaction:Remove(callback)
+    return disFlip.removeUserReaction(tokenOf(self), self.channel_id, self.message_id, self:EmojiString(), self.user_id, callback)
+end
+function Reaction:GetMessage(callback)
+    return disFlip.getMessage(tokenOf(self), self.channel_id, self.message_id, callback)
+end
+function Reaction:Reply(payload, callback)
+    return disFlip.replyMessage(tokenOf(self), self.channel_id, self.message_id, payload, callback)
+end
+
+-- gw:OnMessage(function(msg) ... end, opts?)
+--   opts.ignoreSelf  skip messages written by this bot (default true, avoids answering itself)
+--   opts.ignoreBots  skip every bot account (default false)
+--   opts.prefix      only messages starting with it; the handler gets (msg, commandName, args, argString)
+-- Returns the hook id.
+local function messageFilter(self, fn, opts)
+    opts = opts or {}
+    local ignoreSelf = opts.ignoreSelf ~= false
+    return function(d)
+        if type(d) ~= "table" then return end
+        local author = d.author
+        if ignoreSelf and author and self.user and author.id == self.user.id then return end
+        if opts.ignoreBots and author and author.bot then return end
+        local msg = disFlip.wrapMessage(self.token, d)
+        if opts.prefix then
+            local name, args, argString = msg:Command(opts.prefix)
+            if not name then return end
+            return fn(msg, name, args, argString)
+        end
+        return fn(msg)
+    end
+end
+
+function Gateway:OnMessage(fn, opts)
+    if type(fn) ~= "function" then error("OnMessage needs a function", 2) end
+    return self:AddHook("MESSAGE_CREATE", messageFilter(self, fn, opts))
+end
+function Gateway:OnMessageUpdate(fn, opts)
+    if type(fn) ~= "function" then error("OnMessageUpdate needs a function", 2) end
+    return self:AddHook("MESSAGE_UPDATE", messageFilter(self, fn, opts))
+end
+function Gateway:OnMemberJoin(fn)
+    if type(fn) ~= "function" then error("OnMemberJoin needs a function", 2) end
+    local gw = self
+    return self:AddHook("GUILD_MEMBER_ADD", function(d) fn(disFlip.wrapMember(gw.token, d)) end)
+end
+-- GUILD_MEMBER_REMOVE carries { guild_id, user } only
+function Gateway:OnMemberLeave(fn)
+    if type(fn) ~= "function" then error("OnMemberLeave needs a function", 2) end
+    local gw = self
+    return self:AddHook("GUILD_MEMBER_REMOVE", function(d) fn(disFlip.wrapMember(gw.token, d)) end)
+end
+-- fn(reaction, removed). opts.removals = true also reports removed reactions.
+function Gateway:OnReaction(fn, opts)
+    if type(fn) ~= "function" then error("OnReaction needs a function", 2) end
+    opts = opts or {}
+    local gw = self
+    local function handler(removed)
+        return function(d)
+            if type(d) ~= "table" then return end
+            if opts.ignoreSelf ~= false and gw.user and d.user_id == gw.user.id then return end
+            fn(disFlip.wrapReaction(gw.token, d), removed)
+        end
+    end
+    local id_ = self:AddHook("MESSAGE_REACTION_ADD", handler(false))
+    if opts.removals then self:AddHook("MESSAGE_REACTION_REMOVE", id_, handler(true)) end
+    return id_
+end
+
+disFlip.Message, disFlip.Member, disFlip.Reaction = Message, Member, Reaction
 
 ----------------------------------------------------------------------
 -- Interactions: slash commands, components, modals

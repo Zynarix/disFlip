@@ -100,6 +100,7 @@ local suites = {
     "test_hardening",
     "test_format",
     "test_hooks",
+    "test_objects",
 }
 
 local missing = {}
