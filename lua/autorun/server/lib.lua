@@ -1766,12 +1766,16 @@ end
 function Gateway:AddHook(event, a, b)
     local hid, fn
     if type(a) == "function" then
-        hookSeq = hookSeq + 1
-        hid, fn = "hook" .. hookSeq, a
+        hid, fn = nil, a
     else
         hid, fn = a, b
     end
     if type(fn) ~= "function" then error("AddHook needs a function", 2) end
+    if hid == nil then
+        -- anonymous hook: a nil id must never match (and replace) another hook
+        hookSeq = hookSeq + 1
+        hid = "hook" .. hookSeq
+    end
     local list = self.hooks[event]
     if not list then
         list = {}
