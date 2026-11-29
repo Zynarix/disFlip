@@ -2179,6 +2179,783 @@ end
 
 disFlip.Gateway = Gateway
 
--- @@INTERACTIONS@@
+----------------------------------------------------------------------
+-- Interactions: slash commands, components, modals
+----------------------------------------------------------------------
+
+disFlip.interactionTypes = { PING = 1, APPLICATION_COMMAND = 2, MESSAGE_COMPONENT = 3, AUTOCOMPLETE = 4, MODAL_SUBMIT = 5 }
+
+disFlip.callbackTypes = {
+    PONG = 1,
+    MESSAGE = 4,             -- CHANNEL_MESSAGE_WITH_SOURCE
+    DEFERRED_MESSAGE = 5,    -- "thinking...", edit the answer later
+    DEFERRED_UPDATE = 6,     -- components only: acknowledge, edit the message later
+    UPDATE_MESSAGE = 7,      -- components only: edit the message the component is on
+    AUTOCOMPLETE = 8,
+    MODAL = 9
+}
+
+disFlip.commandTypes = { CHAT_INPUT = 1, USER = 2, MESSAGE = 3 }
+
+disFlip.commandOptionTypes = {
+    SUB_COMMAND = 1, SUB_COMMAND_GROUP = 2, STRING = 3, INTEGER = 4, BOOLEAN = 5, USER = 6,
+    CHANNEL = 7, ROLE = 8, MENTIONABLE = 9, NUMBER = 10, ATTACHMENT = 11
+}
+
+disFlip.componentTypes = {
+    ACTION_ROW = 1, BUTTON = 2, STRING_SELECT = 3, TEXT_INPUT = 4, USER_SELECT = 5, ROLE_SELECT = 6,
+    MENTIONABLE_SELECT = 7, CHANNEL_SELECT = 8, LABEL = 18
+}
+
+disFlip.buttonStyles = { PRIMARY = 1, SECONDARY = 2, SUCCESS = 3, DANGER = 4, LINK = 5 }
+
+disFlip.messageFlags = { SUPPRESS_EMBEDS = 4, EPHEMERAL = 64, SUPPRESS_NOTIFICATIONS = 4096, IS_COMPONENTS_V2 = 32768 }
+
+local CT, OT = disFlip.componentTypes, disFlip.commandOptionTypes
+
+----------------------------------------------------------------------
+-- Application commands
+----------------------------------------------------------------------
+
+local optionKinds = {
+    subcommand = 1, sub_command = 1, group = 2, subcommandgroup = 2, sub_command_group = 2,
+    string = 3, integer = 4, int = 4, boolean = 5, bool = 5, user = 6, channel = 7, role = 8,
+    mentionable = 9, number = 10, float = 10, attachment = 11
+}
+
+-- Command option. kind: a name ("string", "integer", "boolean", "user", "channel", "role",
+-- "mentionable", "number", "attachment", "subcommand", "group") or a number.
+-- opts: required, choices ({ {name=, value=} } or plain values), min_value, max_value,
+--       min_length, max_length, channel_types, autocomplete, options (for subcommands)
+function disFlip.option(kind, name, description, opts)
+    opts = opts or {}
+    if type(kind) == "string" then
+        local k = optionKinds[kind:lower()]
+        if not k then error("unknown option type: " .. kind, 2) end
+        kind = k
+    end
+    name = tostring(name)
+    if #name > 32 or name:find("[%u%s]") then
+        error("option name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
+    end
+    local o = {
+        type = kind,
+        name = name,
+        description = clip(description or name, 100)
+    }
+    if opts.required then o.required = true end
+    if opts.choices then
+        o.choices = {}
+        for i, c in ipairs(opts.choices) do
+            if type(c) == "table" then o.choices[i] = c else o.choices[i] = { name = tostring(c), value = c } end
+        end
+    end
+    for _, k in ipairs({ "min_value", "max_value", "min_length", "max_length", "channel_types", "autocomplete", "options" }) do
+        if opts[k] ~= nil then o[k] = opts[k] end
+    end
+    return o
+end
+
+-- Required options have to come first or Discord rejects the command.
+-- Subcommands keep their order.
+local function sortOptions(options)
+    local req, opt = {}, {}
+    for _, o in ipairs(options or {}) do
+        if o.required then req[#req + 1] = o else opt[#opt + 1] = o end
+    end
+    for _, o in ipairs(opt) do req[#req + 1] = o end
+    return req
+end
+
+-- Slash command definition.
+--   disFlip.slashCommand("ping", "Replies with pong", { disFlip.option("string", "text", "Echo", { required = true }) })
+-- extra: default_member_permissions (permission string), contexts, integration_types, nsfw, ...
+function disFlip.slashCommand(name, description, options, extra)
+    name = tostring(name)
+    if #name > 32 or name:find("[%u%s]") then
+        error("command name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
+    end
+    if description == nil or description == "" then error("slash commands need a description", 2) end
+    local cmd = copy(extra)
+    cmd.type = 1
+    cmd.name = name
+    cmd.description = clip(description, 100)
+    if options and #options > 0 then cmd.options = sortOptions(options) end
+    if type(cmd.default_member_permissions) == "number" then
+        cmd.default_member_permissions = string.format("%.0f", cmd.default_member_permissions)
+    end
+    return cmd
+end
+
+-- Right click menu commands: no description, no options
+function disFlip.userCommand(name, extra)
+    local cmd = copy(extra)
+    cmd.type, cmd.name = 2, tostring(name)
+    return cmd
+end
+
+function disFlip.messageCommand(name, extra)
+    local cmd = copy(extra)
+    cmd.type, cmd.name = 3, tostring(name)
+    return cmd
+end
+
+-- id of the application that belongs to the token (cached)
+local appIds = {}
+function disFlip.resolveApplicationId(token, appId, callback)
+    if appId then return callback(true, tostring(appId)) end
+    local key = bareToken(token)
+    if appIds[key] then return callback(true, appIds[key]) end
+    disFlip.request(token, { path = "/applications/@me" }, function(ok, data, status)
+        if ok and data.id then
+            appIds[key] = tostring(data.id)
+            callback(true, appIds[key])
+        else
+            callback(false, data, status)
+        end
+    end)
+end
+
+local function commandsPath(appId, guild, tail)
+    local p = "/applications/" .. tostring(appId)
+    if guild then p = p .. "/guilds/" .. tostring(guild) end
+    return p .. "/commands" .. (tail and ("/" .. tostring(tail)) or "")
+end
+
+-- Replace ALL commands of a scope with `commands` (bulk overwrite).
+-- guild = nil registers global commands (up to an hour until clients see changes),
+-- a guild id registers guild commands (instant, good for testing).
+-- appId may be nil, it is looked up with /applications/@me.
+function disFlip.registerCommands(token, appId, commands, guild, callback)
+    if type(guild) == "function" then callback, guild = guild, nil end
+    disFlip.resolveApplicationId(token, appId, function(ok, id_, status)
+        if not ok then
+            if callback then callback(false, id_, status) end
+            return
+        end
+        call(token, "PUT", commandsPath(id_, guild), json.array(commands or {}), chain("Register commands", callback))
+    end)
+end
+
+-- Create or update a single command (same name = overwritten)
+function disFlip.registerCommand(token, appId, command, guild, callback)
+    if type(guild) == "function" then callback, guild = guild, nil end
+    disFlip.resolveApplicationId(token, appId, function(ok, id_, status)
+        if not ok then
+            if callback then callback(false, id_, status) end
+            return
+        end
+        call(token, "POST", commandsPath(id_, guild), command, chain("Register command", callback))
+    end)
+end
+
+function disFlip.getCommands(token, appId, guild, callback)
+    if type(guild) == "function" then callback, guild = guild, nil end
+    disFlip.resolveApplicationId(token, appId, function(ok, id_, status)
+        if not ok then
+            if callback then callback(false, id_, status) end
+            return
+        end
+        call(token, "GET", commandsPath(id_, guild), nil, chain("Get commands", callback))
+    end)
+end
+
+function disFlip.deleteCommand(token, appId, commandId, guild, callback)
+    if type(guild) == "function" then callback, guild = guild, nil end
+    disFlip.resolveApplicationId(token, appId, function(ok, id_, status)
+        if not ok then
+            if callback then callback(false, id_, status) end
+            return
+        end
+        call(token, "DELETE", commandsPath(id_, guild, commandId), nil, chain("Delete command", callback))
+    end)
+end
+
+----------------------------------------------------------------------
+-- Components
+----------------------------------------------------------------------
+
+-- label text of text inputs / selects that go into a modal (kept out of the JSON)
+local labelOf = setmetatable({}, { __mode = "k" })
+
+local function emojiOf(e)
+    if e == nil then return nil end
+    if type(e) == "table" then return e end
+    e = tostring(e)
+    local name, eid = e:match("^(.-):(%d+)$")
+    if name then return { name = name, id = eid } end
+    return { name = e }
+end
+
+-- Button. For link buttons (style "LINK") the third argument is the url, otherwise the custom_id.
+--   disFlip.button("Click me", "PRIMARY", "btn_click")
+--   disFlip.button("Docs", "LINK", "https://discord.com/developers/docs")
+-- opts: emoji, disabled
+function disFlip.button(label, style, idOrUrl, opts)
+    opts = opts or {}
+    if type(style) == "string" then
+        local s = disFlip.buttonStyles[style:upper()]
+        if not s then error("unknown button style: " .. style, 2) end
+        style = s
+    end
+    style = style or 1
+    if idOrUrl == nil or idOrUrl == "" then error("a button needs a custom_id (or a url for link buttons)", 2) end
+    local b = { type = CT.BUTTON, style = style }
+    if label ~= nil then b.label = clip(label, 80) end
+    if style == 5 then
+        b.url = tostring(idOrUrl)
+    else
+        if #tostring(idOrUrl) > 100 then error("custom_id is longer than 100 characters", 2) end
+        b.custom_id = tostring(idOrUrl)
+    end
+    if opts.emoji then b.emoji = emojiOf(opts.emoji) end
+    if opts.disabled then b.disabled = true end
+    return b
+end
+
+function disFlip.selectOption(label, value, description, opts)
+    opts = opts or {}
+    local o = { label = clip(label, 100), value = tostring(value == nil and label or value) }
+    if description then o.description = clip(description, 100) end
+    if opts.emoji then o.emoji = emojiOf(opts.emoji) end
+    if opts.default then o.default = true end
+    return o
+end
+
+local function selectBase(kind, customId, opts)
+    opts = opts or {}
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 3) end
+    local s = { type = kind, custom_id = tostring(customId) }
+    for _, k in ipairs({ "placeholder", "min_values", "max_values", "disabled", "required", "default_values" }) do
+        if opts[k] ~= nil then s[k] = opts[k] end
+    end
+    if opts.label then labelOf[s] = opts.label end
+    return s
+end
+
+-- String select menu. options: list of disFlip.selectOption(...) or plain strings.
+-- opts: placeholder, min_values, max_values, disabled, required (modals), label (modals)
+function disFlip.stringSelect(customId, options, opts)
+    local s = selectBase(CT.STRING_SELECT, customId, opts)
+    s.options = {}
+    for i, o in ipairs(options or {}) do
+        if type(o) == "table" then s.options[i] = o else s.options[i] = disFlip.selectOption(o, o) end
+    end
+    if #s.options == 0 or #s.options > 25 then error("a string select needs 1 to 25 options", 2) end
+    return s
+end
+
+function disFlip.userSelect(customId, opts) return selectBase(CT.USER_SELECT, customId, opts) end
+function disFlip.roleSelect(customId, opts) return selectBase(CT.ROLE_SELECT, customId, opts) end
+function disFlip.mentionableSelect(customId, opts) return selectBase(CT.MENTIONABLE_SELECT, customId, opts) end
+function disFlip.channelSelect(customId, opts)
+    local s = selectBase(CT.CHANNEL_SELECT, customId, opts)
+    if opts and opts.channel_types then s.channel_types = opts.channel_types end
+    return s
+end
+
+-- Text input for modals. style: "short" (one line) or "paragraph".
+-- opts: min_length, max_length, required (default true), value, placeholder
+function disFlip.textInput(customId, label, style, opts)
+    opts = opts or {}
+    if style == nil or style == "short" then style = 1 elseif style == "paragraph" then style = 2 end
+    local t = { type = CT.TEXT_INPUT, custom_id = tostring(customId), style = style }
+    for _, k in ipairs({ "min_length", "max_length", "required", "value", "placeholder" }) do
+        if opts[k] ~= nil then t[k] = opts[k] end
+    end
+    labelOf[t] = label
+    return t
+end
+
+-- Layout row: up to 5 buttons or exactly one select
+function disFlip.actionRow(...)
+    local items = { ... }
+    if #items == 1 and type(items[1]) == "table" and items[1].type == nil and items[1][1] ~= nil then items = items[1] end
+    if #items == 0 then error("an action row cannot be empty", 2) end
+    local buttons, selects = 0, 0
+    for _, c in ipairs(items) do
+        if c.type == CT.BUTTON then buttons = buttons + 1 else selects = selects + 1 end
+    end
+    if selects > 1 or (selects == 1 and buttons > 0) or buttons > 5 then
+        error("an action row holds up to 5 buttons or a single select menu", 2)
+    end
+    local row = { type = CT.ACTION_ROW, components = {} }
+    for i, c in ipairs(items) do
+        row.components[i] = c
+        local label = labelOf[c]
+        if label and c.type == CT.TEXT_INPUT and c.label == nil then
+            -- text inputs directly in an action row still carry their own label
+            c = copy(c)
+            c.label = clip(label, 45)
+            row.components[i] = c
+        end
+    end
+    return row
+end
+
+-- Label wrapper used in modals: a text/select component with a title and description
+function disFlip.label(label, component, description)
+    local l = { type = CT.LABEL, label = clip(label, 45), component = component }
+    if description then l.description = clip(description, 100) end
+    return l
+end
+
+-- Modal response data. Pass text inputs / selects directly, they are wrapped in labels
+-- (the text given to textInput becomes the label), or pass your own labels / rows.
+--   disFlip.modal("report", "Bug report", {
+--       disFlip.textInput("what", "What happened?", "paragraph", { max_length = 500 }),
+--       disFlip.textInput("where", "Where?")
+--   })
+function disFlip.modal(customId, title, components)
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    local out = {}
+    for i, c in ipairs(components or {}) do
+        if c.type == CT.LABEL or c.type == CT.ACTION_ROW then
+            out[i] = c
+        else
+            out[i] = disFlip.label(labelOf[c] or c.custom_id, c)
+        end
+    end
+    if #out == 0 or #out > 5 then error("a modal holds 1 to 5 components", 2) end
+    return { custom_id = tostring(customId), title = clip(title, 45), components = out }
+end
+
+-- Values of a submitted modal: { custom_id = "text" | { "selected", ... } }
+function disFlip.modalValues(data)
+    local out = {}
+    local function walk(list)
+        for _, c in ipairs(list or {}) do
+            if c.custom_id then
+                if c.value ~= nil then out[c.custom_id] = c.value
+                elseif c.values ~= nil then out[c.custom_id] = c.values end
+            end
+            if c.component then walk({ c.component }) end
+            if c.components then walk(c.components) end
+        end
+    end
+    walk(data and data.components)
+    return out
+end
+
+----------------------------------------------------------------------
+-- Interaction responses (no bot token needed, the interaction token authorizes them)
+----------------------------------------------------------------------
+
+local function interactionIds(interaction)
+    if type(interaction) ~= "table" or not interaction.id or not interaction.token then
+        error("expected an INTERACTION_CREATE payload with id and token", 3)
+    end
+    return tostring(interaction.id), tostring(interaction.token), tostring(interaction.application_id or "")
+end
+
+local function hookExtra() return { noAuth = true, noGlobal = true } end
+
+-- Low level: POST /interactions/{id}/{token}/callback
+function disFlip.interactionCallback(interaction, kind, data, callback)
+    local iid, itoken = interactionIds(interaction)
+    local body = { type = kind }
+    if data ~= nil then body.data = data end
+    call(nil, "POST", path("interactions", iid, itoken, "callback"), body, chain("Interaction response", callback), hookExtra())
+end
+
+local function flagged(payload, ephemeral)
+    local p = toPayload(payload)
+    if ephemeral then p.flags = (p.flags or 0) + (((p.flags or 0) % 128 >= 64) and 0 or 64) end
+    return p
+end
+
+-- Respond with a message. ephemeral = only the invoking user sees it.
+function disFlip.interactionReply(interaction, payload, ephemeral, callback)
+    if type(ephemeral) == "function" then callback, ephemeral = ephemeral, nil end
+    disFlip.interactionCallback(interaction, 4, flagged(payload, ephemeral), callback)
+end
+
+-- Acknowledge now, answer later (within 15 minutes) with interactionEditOriginal / interactionFollowup
+function disFlip.interactionDefer(interaction, ephemeral, callback)
+    if type(ephemeral) == "function" then callback, ephemeral = ephemeral, nil end
+    disFlip.interactionCallback(interaction, 5, ephemeral and { flags = 64 } or nil, callback)
+end
+
+function disFlip.interactionDeferUpdate(interaction, callback)
+    disFlip.interactionCallback(interaction, 6, nil, callback)
+end
+
+-- Components: edit the message the component belongs to
+function disFlip.interactionUpdate(interaction, payload, callback)
+    disFlip.interactionCallback(interaction, 7, toPayload(payload), callback)
+end
+
+function disFlip.interactionModal(interaction, modal, callback)
+    disFlip.interactionCallback(interaction, 9, modal, callback)
+end
+
+-- choices: list of { name =, value = } or plain strings (max 25)
+function disFlip.interactionAutocomplete(interaction, choices, callback)
+    local list = {}
+    for i, c in ipairs(choices or {}) do
+        if i > 25 then break end
+        if type(c) == "table" then list[i] = c else list[i] = { name = clip(c, 100), value = c } end
+    end
+    disFlip.interactionCallback(interaction, 8, { choices = json.array(list) }, callback)
+end
+
+function disFlip.interactionEditOriginal(interaction, payload, callback)
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "PATCH", path("webhooks", appId, itoken, "messages", "@original"), toPayload(payload), chain("Edit response", callback), hookExtra())
+end
+
+function disFlip.interactionDeleteOriginal(interaction, callback)
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "DELETE", path("webhooks", appId, itoken, "messages", "@original"), nil, chain("Delete response", callback), hookExtra())
+end
+
+function disFlip.interactionGetOriginal(interaction, callback)
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "GET", path("webhooks", appId, itoken, "messages", "@original"), nil, chain("Get response", callback), hookExtra())
+end
+
+-- Additional message after the first response
+function disFlip.interactionFollowup(interaction, payload, ephemeral, callback)
+    if type(ephemeral) == "function" then callback, ephemeral = ephemeral, nil end
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "POST", path("webhooks", appId, itoken), flagged(payload, ephemeral), chain("Followup", callback), hookExtra())
+end
+
+function disFlip.interactionEditFollowup(interaction, message, payload, callback)
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "PATCH", path("webhooks", appId, itoken, "messages", message), toPayload(payload), chain("Edit followup", callback), hookExtra())
+end
+
+function disFlip.interactionDeleteFollowup(interaction, message, callback)
+    local _, itoken, appId = interactionIds(interaction)
+    call(nil, "DELETE", path("webhooks", appId, itoken, "messages", message), nil, chain("Delete followup", callback), hookExtra())
+end
+
+----------------------------------------------------------------------
+-- Interaction context: one object per interaction with friendly methods
+----------------------------------------------------------------------
+
+local Ctx = {}
+Ctx.__index = Ctx
+
+local function flattenOptions(options, out, types, state)
+    for _, o in ipairs(options or {}) do
+        if o.type == OT.SUB_COMMAND_GROUP then
+            state.group = o.name
+            flattenOptions(o.options, out, types, state)
+        elseif o.type == OT.SUB_COMMAND then
+            state.subcommand = o.name
+            flattenOptions(o.options, out, types, state)
+        else
+            out[o.name] = o.value
+            types[o.name] = o.type
+            if o.focused then state.focused = { name = o.name, value = o.value, type = o.type } end
+        end
+    end
+end
+
+-- Build a context from an INTERACTION_CREATE payload.
+function disFlip.newContext(token, interaction)
+    local ctx = setmetatable({}, Ctx)
+    ctx.token = token
+    ctx.interaction = interaction
+    ctx.id = interaction.id
+    ctx.type = interaction.type
+    ctx.application_id = interaction.application_id
+    ctx.guild_id = interaction.guild_id
+    ctx.channel_id = interaction.channel_id or (interaction.channel and interaction.channel.id)
+    ctx.channel = interaction.channel
+    ctx.member = interaction.member
+    ctx.user = (interaction.member and interaction.member.user) or interaction.user
+    ctx.locale = interaction.locale
+    ctx.message = interaction.message
+    ctx.permissions = interaction.member and interaction.member.permissions
+    ctx.app_permissions = interaction.app_permissions
+    ctx.data = interaction.data or {}
+    ctx.name = ctx.data.name
+    ctx.commandType = ctx.data.type
+    ctx.targetId = ctx.data.target_id
+    ctx.customId = ctx.data.custom_id
+    ctx.values = ctx.data.values
+    ctx.componentType = ctx.data.component_type
+    ctx.options, ctx.optionTypes = {}, {}
+    local state = {}
+    flattenOptions(ctx.data.options, ctx.options, ctx.optionTypes, state)
+    ctx.subcommand, ctx.group, ctx.focused = state.subcommand, state.group, state.focused
+    ctx.resolved = ctx.data.resolved or {}
+    if ctx.type == disFlip.interactionTypes.MODAL_SUBMIT then ctx.fields = disFlip.modalValues(ctx.data) end
+    ctx.acked, ctx.deferred = false, false
+    return ctx
+end
+
+-- "name", "name sub" or "name group sub": the key command handlers are registered under
+function Ctx:CommandPath()
+    local p = self.name or ""
+    if self.group then p = p .. " " .. self.group end
+    if self.subcommand then p = p .. " " .. self.subcommand end
+    return p
+end
+
+function Ctx:GetOption(name, default)
+    local v = self.options[name]
+    if v == nil then return default end
+    return v
+end
+
+-- Resolved user / member / channel / role / attachment of an option
+function Ctx:GetResolved(name)
+    local v, t, r = self.options[name], self.optionTypes[name], self.resolved
+    if v == nil then return nil end
+    if t == OT.USER then
+        local u = r.users and r.users[v]
+        local m = r.members and r.members[v]
+        return u, m
+    elseif t == OT.CHANNEL then return r.channels and r.channels[v]
+    elseif t == OT.ROLE then return r.roles and r.roles[v]
+    elseif t == OT.ATTACHMENT then return r.attachments and r.attachments[v]
+    elseif t == OT.MENTIONABLE then
+        return (r.users and r.users[v]) or (r.roles and r.roles[v]), r.members and r.members[v]
+    end
+end
+
+-- Target of a user / message context menu command
+function Ctx:GetTarget()
+    local id_ = self.targetId
+    if not id_ then return nil end
+    local r = self.resolved
+    if r.messages and r.messages[id_] then return r.messages[id_] end
+    return r.users and r.users[id_], r.members and r.members[id_]
+end
+
+function Ctx:HasPermission(flag) return disFlip.hasPermission(self.permissions, flag) end
+
+local function ack(self)
+    self.acked = true
+    timer.Remove("DisFlipAD_" .. tostring(self.id))
+end
+
+local function ctxArgs(a, b)
+    if type(a) == "function" then return nil, a end
+    return a, b
+end
+
+-- Send the first answer; a later call becomes a followup. After Defer() the first
+-- Reply replaces the "thinking..." message. payload: string or message table.
+function Ctx:Reply(payload, ephemeral, callback)
+    ephemeral, callback = ctxArgs(ephemeral, callback)
+    if not self.acked then
+        ack(self)
+        return disFlip.interactionReply(self.interaction, payload, ephemeral, callback)
+    end
+    if self.deferred and not self.answered then
+        self.answered = true
+        return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+    end
+    return disFlip.interactionFollowup(self.interaction, payload, ephemeral, callback)
+end
+
+-- Acknowledge, answer later with Reply / Edit / Followup
+function Ctx:Defer(ephemeral, callback)
+    ephemeral, callback = ctxArgs(ephemeral, callback)
+    if self.acked then
+        if callback then callback(false, { message = "interaction already acknowledged" }, 0) end
+        return
+    end
+    ack(self)
+    self.deferred = true
+    disFlip.interactionDefer(self.interaction, ephemeral, callback)
+end
+
+-- Components and modals opened from a message: acknowledge without any visible change
+function Ctx:DeferUpdate(callback)
+    if self.acked then
+        if callback then callback(false, { message = "interaction already acknowledged" }, 0) end
+        return
+    end
+    ack(self)
+    self.deferred, self.answered = true, true
+    disFlip.interactionDeferUpdate(self.interaction, callback)
+end
+
+-- Components: edit the message the component is on
+function Ctx:Update(payload, callback)
+    if not self.acked then
+        ack(self)
+        self.answered = true
+        return disFlip.interactionUpdate(self.interaction, payload, callback)
+    end
+    return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+end
+
+-- Edit the original response (or, for components, the message the component is on)
+function Ctx:Edit(payload, callback)
+    if not self.acked and self.type == disFlip.interactionTypes.MESSAGE_COMPONENT then
+        return self:Update(payload, callback)
+    end
+    return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+end
+Ctx.EditOriginal = Ctx.Edit
+
+function Ctx:Delete(callback)
+    return disFlip.interactionDeleteOriginal(self.interaction, callback)
+end
+
+-- Extra message. Before the first response it is sent as the response itself.
+function Ctx:Followup(payload, ephemeral, callback)
+    ephemeral, callback = ctxArgs(ephemeral, callback)
+    if not self.acked then return self:Reply(payload, ephemeral, callback) end
+    return disFlip.interactionFollowup(self.interaction, payload, ephemeral, callback)
+end
+
+function Ctx:EditFollowup(message, payload, callback)
+    return disFlip.interactionEditFollowup(self.interaction, message, payload, callback)
+end
+
+function Ctx:DeleteFollowup(message, callback)
+    return disFlip.interactionDeleteFollowup(self.interaction, message, callback)
+end
+
+-- Show a modal (disFlip.modal(...)). Has to be the first response.
+function Ctx:Modal(modal, callback)
+    if self.acked then
+        if callback then callback(false, { message = "a modal has to be the first response" }, 0) end
+        return
+    end
+    ack(self)
+    return disFlip.interactionModal(self.interaction, modal, callback)
+end
+
+function Ctx:Autocomplete(choices, callback)
+    if self.acked then return end
+    ack(self)
+    return disFlip.interactionAutocomplete(self.interaction, choices, callback)
+end
+
+-- Send an ordinary message into the channel of the interaction (needs the bot token)
+function Ctx:Send(payload, callback)
+    if not self.channel_id then
+        if callback then callback(false, { message = "no channel" }, 0) end
+        return
+    end
+    return disFlip.sendMessageEx(self.token, self.channel_id, payload, callback)
+end
+
+----------------------------------------------------------------------
+-- Router: dispatches INTERACTION_CREATE to handlers
+----------------------------------------------------------------------
+
+local Router = {}
+Router.__index = Router
+
+local function newTable() return { exact = {}, list = {} } end
+
+local function addHandler(tbl, key, fn)
+    if type(fn) ~= "function" then error("handler must be a function", 3) end
+    if type(key) == "function" then
+        tbl.list[#tbl.list + 1] = { match = key, fn = fn }
+    elseif type(key) == "string" and key:sub(-1) == "*" then
+        local prefix = key:sub(1, -2)
+        tbl.list[#tbl.list + 1] = { match = function(id_) return id_:sub(1, #prefix) == prefix end, fn = fn }
+    else
+        tbl.exact[tostring(key)] = fn
+    end
+end
+
+local function findHandler(tbl, key)
+    if key == nil then return nil end
+    local fn = tbl.exact[key]
+    if fn then return fn end
+    for _, h in ipairs(tbl.list) do
+        local ok, hit = pcall(h.match, key)
+        if ok and hit then return h.fn end
+    end
+end
+
+-- Router for one bot. Options: autoDefer (seconds, default 2.5, false to disable),
+-- errorReply (text shown if a handler fails before answering).
+function disFlip.createRouter(token, opts)
+    opts = opts or {}
+    local r = setmetatable({
+        token = token,
+        commands = newTable(), components = newTable(), modals = newTable(), autocompletes = newTable(),
+        autoDefer = opts.autoDefer == nil and 2.5 or opts.autoDefer,
+        errorReply = opts.errorReply == nil and "Something went wrong while running this command." or opts.errorReply,
+    }, Router)
+    return r
+end
+
+-- Slash command handler. key: "name", "name sub" or "name group sub"; a function(path) matcher also works.
+function Router:command(key, fn) addHandler(self.commands, key, fn); return self end
+-- Component handler. key: exact custom_id, "prefix*" or a matcher function.
+function Router:component(key, fn) addHandler(self.components, key, fn); return self end
+function Router:modal(key, fn) addHandler(self.modals, key, fn); return self end
+-- Autocomplete handler for a command path
+function Router:autocomplete(key, fn) addHandler(self.autocompletes, key, fn); return self end
+
+function Router:clear()
+    self.commands, self.components, self.modals, self.autocompletes = newTable(), newTable(), newTable(), newTable()
+end
+
+local IT = disFlip.interactionTypes
+
+function Router:handle(interaction)
+    if type(interaction) ~= "table" or not interaction.id or not interaction.token then return false end
+    local ctx = disFlip.newContext(self.token, interaction)
+    local fn
+    if interaction.type == IT.APPLICATION_COMMAND then
+        fn = findHandler(self.commands, ctx:CommandPath()) or findHandler(self.commands, ctx.name)
+    elseif interaction.type == IT.MESSAGE_COMPONENT then
+        fn = findHandler(self.components, ctx.customId)
+    elseif interaction.type == IT.AUTOCOMPLETE then
+        fn = findHandler(self.autocompletes, ctx:CommandPath()) or findHandler(self.autocompletes, ctx.name)
+    elseif interaction.type == IT.MODAL_SUBMIT then
+        fn = findHandler(self.modals, ctx.customId)
+    else
+        return false
+    end
+
+    if not fn then
+        dlog("no handler for interaction type " .. tostring(interaction.type) .. " " .. tostring(ctx.name or ctx.customId))
+        if self.onUnhandled then safeCall(self.onUnhandled, ctx) end
+        return false
+    end
+
+    local needsAck = interaction.type ~= IT.AUTOCOMPLETE
+    if self.autoDefer and needsAck then
+        -- an interaction has to be answered within 3 seconds: if the handler is still
+        -- busy (e.g. waiting for a REST call) acknowledge for it, its Reply then edits
+        timer.Create("DisFlipAD_" .. tostring(ctx.id), self.autoDefer, 1, function()
+            if not ctx.acked then
+                if interaction.type == IT.MESSAGE_COMPONENT or interaction.type == IT.MODAL_SUBMIT and interaction.message then
+                    ctx:DeferUpdate()
+                else
+                    ctx:Defer()
+                end
+            end
+        end)
+    end
+
+    local ok = safeCall(fn, ctx)
+    if not ok and not ctx.acked and self.errorReply and needsAck then
+        ctx:Reply(self.errorReply, true)
+    end
+    return true
+end
+
+-- Listen to INTERACTION_CREATE on a gateway (returns the hook id)
+function Router:attach(gw)
+    self.gateway = gw
+    local router = self
+    self.hookId = gw:AddHook("INTERACTION_CREATE", "__disflip_router", function(d) router:handle(d) end)
+    return self.hookId
+end
+
+function Router:detach()
+    if self.gateway then self.gateway:RemoveHook("INTERACTION_CREATE", "__disflip_router") end
+    self.gateway = nil
+end
+
+disFlip.Router = Router
+disFlip.Context = Ctx
 
 _G.disFlip = disFlip
