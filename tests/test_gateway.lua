@@ -687,3 +687,107 @@ test("an error in a coroutine after WaitFor is reported, not swallowed", functio
     ok(mock.errors[1]:find("boom", 1, true), "the error text is reported")
     mock.errors = {} -- expected, do not fail the test
 end)
+
+----------------------------------------------------------------------
+-- review fixes: close codes gwsockets does not report, cache reset on READY
+----------------------------------------------------------------------
+
+test("closes right after IDENTIFY without READY stop the retry loop (no close code available)", function()
+    local d, gw, ws = start()
+    d.reconnectJitter = 0
+    local fatal
+    gw:AddHook("GATEWAY_FATAL", function(info) fatal = info end)
+    local identifies = 0
+    for i = 1, 20 do
+        ws = mock.ws.last()
+        ws:_connect(); ws:_recv(HELLO)
+        identifies = identifies + #ws:sentOp(2)
+        ws:_drop() -- onDisconnected() without arguments, like the real gwsockets
+        mock.advance(70)
+        if not gw:IsValid() then break end
+    end
+    eq(identifies, d.maxIdentifyFailures, "gives up after maxIdentifyFailures identifies")
+    ok(fatal, "GATEWAY_FATAL fired")
+    ok(fatal.reason:find("IDENTIFY", 1, true))
+    ok(not gw:IsValid())
+    local before = #mock.ws.list
+    mock.advance(1000)
+    eq(#mock.ws.list, before, "no further connection attempts")
+end)
+
+test("a successful READY resets the identify failure counter", function()
+    local d, gw, ws = start()
+    for i = 1, d.maxIdentifyFailures - 1 do
+        ws = mock.ws.last()
+        ws:_connect(); ws:_recv(HELLO)
+        ws:_drop()
+        mock.advance(70)
+    end
+    ws = mock.ws.last()
+    ws:_connect(); ws:_recv(HELLO); ws:_recv(ready(1))
+    ws:_drop()
+    mock.advance(70)
+    for i = 1, d.maxIdentifyFailures - 1 do
+        ws = mock.ws.last()
+        ws:_connect(); ws:_recv(HELLO)
+        ws:_drop()
+        mock.advance(70)
+    end
+    ok(gw:IsValid(), "still trying: the counter started over after READY")
+end)
+
+test("ordinary drops while connected or resuming never count as identify failures", function()
+    local d, gw, ws = start()
+    ws:_connect(); ws:_recv(HELLO); ws:_recv(ready(1))
+    for i = 1, 10 do
+        mock.ws.last():_drop()
+        mock.advance(70)
+        local w = mock.ws.last()
+        w:_connect(); w:_recv(HELLO); w:_recv({ op = 0, t = "RESUMED", s = 2 + i, d = {} })
+    end
+    ok(gw:IsValid())
+end)
+
+test("op 9 (not resumable) pauses are not identify failures", function()
+    local d, gw, ws = start()
+    for i = 1, 10 do
+        ws = mock.ws.last()
+        ws:_connect(); ws:_recv(HELLO)
+        ws:_recv({ op = 9, d = false })
+        mock.advance(6)
+    end
+    ok(gw:IsValid())
+end)
+
+test("READY after a fresh session clears the cache, GUILD_CREATE refills it", function()
+    local d, gw, ws = start({ cache = true })
+    ws:_connect(); ws:_recv(HELLO)
+    ws:_recv({ op = 0, t = "READY", s = 1, d = { session_id = "S", user = { id = "1" }, guilds = { { id = "G1" }, { id = "G2" } } } })
+    ws:_recv({ op = 0, t = "GUILD_CREATE", s = 2, d = { id = "G1", channels = { { id = "C1" } }, members = { { user = { id = "U1" } } } } })
+    ws:_recv({ op = 0, t = "GUILD_CREATE", s = 3, d = { id = "G2", channels = { { id = "C2" } } } })
+    eq(gw.cache:guildCount(), 2)
+    ws:_recv({ op = 9, d = false })
+    mock.advance(6)
+    ws = mock.ws.last()
+    ws:_connect(); ws:_recv(HELLO)
+    ws:_recv({ op = 0, t = "READY", s = 1, d = { session_id = "S2", user = { id = "1" }, guilds = { { id = "G1" } } } })
+    eq(gw.cache:getGuild("G2"), nil, "left guild is gone")
+    eq(gw.cache:getChannel("C2"), nil)
+    eq(gw.cache:guildCount(), 0)
+    ws:_recv({ op = 0, t = "GUILD_CREATE", s = 2, d = { id = "G1", channels = { { id = "C9" } } } })
+    ok(gw.cache:getGuild("G1"))
+    eq(gw.cache:getChannel("C1"), nil, "deleted channel is gone")
+    ok(gw.cache:getChannel("C9"))
+end)
+
+test("RESUMED keeps the cache", function()
+    local d, gw, ws = start({ cache = true })
+    ws:_connect(); ws:_recv(HELLO); ws:_recv(ready(1))
+    ws:_recv({ op = 0, t = "GUILD_CREATE", s = 2, d = { id = "G1" } })
+    ws:_recv({ op = 7 })
+    mock.advance(1.5)
+    ws = mock.ws.last()
+    ws:_connect(); ws:_recv(HELLO)
+    ws:_recv({ op = 0, t = "RESUMED", s = 3, d = {} })
+    ok(gw.cache:getGuild("G1"))
+end)

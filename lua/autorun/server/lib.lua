@@ -1608,6 +1608,10 @@ disFlip.reconnectBase = 1       -- first reconnect delay in seconds, doubled eac
 disFlip.reconnectMax = 60       -- upper bound of the delay
 disFlip.reconnectJitter = 0.2   -- random extra of up to 20 percent
 disFlip.helloTimeout = 30       -- seconds to wait for HELLO after connecting
+-- gwsockets does not report the close code, so Discord's fatal codes (4004, 4013, 4014 ...)
+-- cannot be seen. They are always sent right after IDENTIFY, so the bot gives up when the
+-- connection was closed this many times in a row after IDENTIFY without ever getting READY.
+disFlip.maxIdentifyFailures = 5
 disFlip.random = function() return math.random() end
 
 -- Close codes after which reconnecting cannot work (bad token, bad intents ...)
@@ -1674,6 +1678,10 @@ end
 function Cache:handle(name, d)
     if type(d) ~= "table" then return end
     if name == "READY" then
+        -- READY always starts a new session: whatever was cached during an earlier one
+        -- may be gone now (left guilds, deleted channels) and Discord will not say so.
+        -- GUILD_CREATE refills the cache for every guild the bot is still in.
+        self:clear()
         self.user = d.user
         for _, g in ipairs(d.guilds or {}) do
             if g.id then self.unavailable[g.id] = true end
@@ -1999,6 +2007,7 @@ function Gateway:_onHello(d)
         }
         if self.presence then ident.presence = self.presence end
         if self.shard then ident.shard = self.shard end
+        self.identifying = true
         self:send(disFlip.op.identify, ident)
     end
 end
@@ -2019,6 +2028,7 @@ function Gateway:_dispatch(name, d)
     if name == "READY" and type(d) == "table" then
         self.sid = d.session_id
         self.resu = d.resume_gateway_url or ""
+        self.identifying, self.identFails = false, 0
         self.user = d.user
         self.applicationId = d.application and d.application.id or (d.user and d.user.id)
         self.ready = true
@@ -2070,17 +2080,28 @@ end
 function Gateway:_lost(code, reason, delay)
     self:_stopTimers()
     self.ready = false
+    local wasIdentifying = self.identifying
+    self.identifying = false
     self.ws = nil
     self.gen = self.gen + 1 -- late callbacks of the old socket are ignored from now on
     code = tonumber(code)
     if code and NO_RESUME_CLOSE[code] then self:_clearSession() end
     local fatal = code and FATAL_CLOSE[code]
+    if wasIdentifying and not delay then
+        -- closed after IDENTIFY and before READY (not Discord's op 9 pause)
+        self.identFails = (self.identFails or 0) + 1
+        if not fatal and self.identFails >= disFlip.maxIdentifyFailures then
+            fatal = "the connection was closed " .. self.identFails .. " times right after IDENTIFY: " ..
+                "most likely the token is wrong (4004) or the intents are invalid / not enabled in the " ..
+                "Developer Portal (4013, 4014). Giving up so the token is not reset by Discord"
+        end
+    end
     local reconnect = not self.stopped and not fatal
     dlog("disconnected: " .. tostring(code) .. " " .. tostring(reason))
     self:_fire("GATEWAY_DISCONNECT", { code = code, reason = reason, willReconnect = reconnect })
     if fatal then
         self.stopped = true
-        warn("Gateway closed (" .. tostring(code) .. "): " .. fatal)
+        warn("Gateway closed" .. (code and (" (" .. tostring(code) .. ")") or "") .. ": " .. fatal)
         self:_fire("GATEWAY_FATAL", { code = code, reason = fatal })
     elseif reconnect then
         self:_scheduleReconnect(delay)
