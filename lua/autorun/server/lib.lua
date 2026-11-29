@@ -3307,6 +3307,7 @@ function disFlip.option(kind, name, description, opts)
     if #name > 32 or name:find("[%u%s]") then
         error("option name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
     end
+    if name == "" then error("an option needs a name", 2) end
     local o = {
         type = kind,
         name = name,
@@ -3314,15 +3315,37 @@ function disFlip.option(kind, name, description, opts)
     }
     if opts.required then o.required = true end
     if opts.choices then
+        if opts.autocomplete then error("option '" .. name .. "': choices and autocomplete cannot be combined", 2) end
+        if kind ~= OT.STRING and kind ~= OT.INTEGER and kind ~= OT.NUMBER then
+            error("option '" .. name .. "': only string, integer and number options can have choices", 2)
+        end
+        if #opts.choices > 25 then error("option '" .. name .. "': at most 25 choices, got " .. #opts.choices, 2) end
         o.choices = {}
         for i, c in ipairs(opts.choices) do
-            if type(c) == "table" then o.choices[i] = c else o.choices[i] = { name = tostring(c), value = c } end
+            local choice
+            if type(c) == "table" then choice = copy(c) else choice = { name = tostring(c), value = c } end
+            choice.name = clip(choice.name, 100)
+            if kind == OT.STRING and type(choice.value) ~= "string" then
+                error("option '" .. name .. "': choice " .. i .. " needs a string value", 2)
+            elseif kind ~= OT.STRING and type(choice.value) ~= "number" then
+                error("option '" .. name .. "': choice " .. i .. " needs a number value", 2)
+            end
+            if type(choice.value) == "string" and #choice.value > 100 then
+                error("option '" .. name .. "': choice " .. i .. " value is longer than 100 characters", 2)
+            end
+            o.choices[i] = choice
         end
+    end
+    if opts.autocomplete and kind ~= OT.STRING and kind ~= OT.INTEGER and kind ~= OT.NUMBER then
+        error("option '" .. name .. "': only string, integer and number options can use autocomplete", 2)
     end
     for _, k in ipairs({ "min_value", "max_value", "min_length", "max_length", "channel_types", "autocomplete", "options" }) do
         if opts[k] ~= nil then o[k] = opts[k] end
     end
-    if o.options then o.options = sortOptions(o.options) end
+    if o.options then
+        if #o.options > 25 then error("option '" .. name .. "': at most 25 sub options, got " .. #o.options, 2) end
+        o.options = sortOptions(o.options)
+    end
     return o
 end
 
@@ -3334,7 +3357,9 @@ function disFlip.slashCommand(name, description, options, extra)
     if #name > 32 or name:find("[%u%s]") then
         error("command name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
     end
+    if name == "" then error("a command needs a name", 2) end
     if description == nil or description == "" then error("slash commands need a description", 2) end
+    if options and #options > 25 then error("command '" .. name .. "': at most 25 options, got " .. #options, 2) end
     local cmd = copy(extra)
     cmd.type = 1
     cmd.name = name
@@ -3347,16 +3372,49 @@ function disFlip.slashCommand(name, description, options, extra)
 end
 
 -- Right click menu commands: no description, no options
+-- Names may contain capitals and spaces ("Report message") but only up to 32 characters.
+local function menuName(name, level)
+    name = tostring(name)
+    if name == "" or strlen(name) > 32 then
+        error("a context menu command name needs 1 to 32 characters, got '" .. name .. "'", level or 3)
+    end
+    return name
+end
+
 function disFlip.userCommand(name, extra)
     local cmd = copy(extra)
-    cmd.type, cmd.name = 2, tostring(name)
+    cmd.type, cmd.name = 2, menuName(name)
+    if type(cmd.default_member_permissions) == "number" then
+        cmd.default_member_permissions = string.format("%.0f", cmd.default_member_permissions)
+    end
     return cmd
 end
 
 function disFlip.messageCommand(name, extra)
     local cmd = copy(extra)
-    cmd.type, cmd.name = 3, tostring(name)
+    cmd.type, cmd.name = 3, menuName(name)
+    if type(cmd.default_member_permissions) == "number" then
+        cmd.default_member_permissions = string.format("%.0f", cmd.default_member_permissions)
+    end
     return cmd
+end
+
+-- Check a list of commands against Discord's rules before they are sent. Returns a list of
+-- readable problems (empty when fine): duplicate names per type, more than 100 slash
+-- commands or 5 user / 5 message commands.
+function disFlip.validateCommands(commands)
+    local problems, seen, count = {}, {}, { [1] = 0, [2] = 0, [3] = 0 }
+    for _, c in ipairs(commands or {}) do
+        local kind = c.type or 1
+        local key = kind .. ":" .. tostring(c.name)
+        if seen[key] then problems[#problems + 1] = "command '" .. tostring(c.name) .. "' is defined twice" end
+        seen[key] = true
+        count[kind] = (count[kind] or 0) + 1
+    end
+    if count[1] > 100 then problems[#problems + 1] = "at most 100 slash commands, got " .. count[1] end
+    if count[2] > 15 then problems[#problems + 1] = "at most 15 user commands, got " .. count[2] end
+    if count[3] > 15 then problems[#problems + 1] = "at most 15 message commands, got " .. count[3] end
+    return problems
 end
 
 -- A command given as a plain table gets the same option ordering as one built
@@ -3403,6 +3461,9 @@ function disFlip.registerCommands(token, appId, commands, guild, callback)
         end
         local list = {}
         for i, c in ipairs(commands or {}) do list[i] = normalizeCommand(c) end
+        for _, problem in ipairs(disFlip.validateCommands(list)) do
+            warnOnce("commands:" .. problem, "registerCommands: " .. problem)
+        end
         call(token, "PUT", commandsPath(id_, guild), json.array(list), chain("Register commands", callback))
     end)
 end
@@ -3496,6 +3557,10 @@ local function selectBase(kind, customId, opts)
     opts = opts or {}
     if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 3) end
     local s = { type = kind, custom_id = tostring(customId) }
+    if opts.min_values and (opts.min_values < 0 or opts.min_values > 25) then error("min_values must be between 0 and 25", 3) end
+    if opts.max_values and (opts.max_values < 1 or opts.max_values > 25) then error("max_values must be between 1 and 25", 3) end
+    if opts.min_values and opts.max_values and opts.min_values > opts.max_values then error("min_values is larger than max_values", 3) end
+    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 150) end
     for _, k in ipairs({ "placeholder", "min_values", "max_values", "disabled", "required", "default_values" }) do
         if opts[k] ~= nil then s[k] = opts[k] end
     end
@@ -3529,6 +3594,16 @@ end
 function disFlip.textInput(customId, label, style, opts)
     opts = opts or {}
     if style == nil or style == "short" then style = 1 elseif style == "paragraph" then style = 2 end
+    if style ~= 1 and style ~= 2 then error("text input style must be \"short\" or \"paragraph\"", 2) end
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    if opts.max_length and (opts.max_length < 1 or opts.max_length > 4000) then
+        error("text input max_length must be between 1 and 4000", 2)
+    end
+    if opts.min_length and (opts.min_length < 0 or opts.min_length > 4000 or (opts.max_length and opts.min_length > opts.max_length)) then
+        error("text input min_length must be between 0 and max_length (at most 4000)", 2)
+    end
+    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 100) end
+    if opts.value then opts = copy(opts); opts.value = clip(opts.value, opts.max_length or 4000) end
     local t = { type = CT.TEXT_INPUT, custom_id = tostring(customId), style = style }
     for _, k in ipairs({ "min_length", "max_length", "required", "value", "placeholder" }) do
         if opts[k] ~= nil then t[k] = opts[k] end
@@ -3662,11 +3737,42 @@ end
 -- choices: list of { name =, value = } or plain strings (max 25)
 function disFlip.interactionAutocomplete(interaction, choices, callback)
     local list = {}
+    if type(choices) == "table" and #choices > 25 then
+        warnOnce("autocomplete25", "autocomplete answers hold at most 25 choices, the rest is dropped " ..
+            "(use disFlip.filterChoices(list, typedText) to pick the matching ones)")
+    end
     for i, c in ipairs(choices or {}) do
         if i > 25 then break end
-        if type(c) == "table" then list[i] = c else list[i] = { name = clip(c, 100), value = c } end
+        if type(c) == "table" then
+            list[i] = { name = clip(c.name, 100), value = type(c.value) == "string" and clip(c.value, 100) or c.value }
+        else
+            local text = tostring(c)
+            list[i] = { name = clip(text, 100), value = type(c) == "number" and c or clip(text, 100) }
+        end
     end
     disFlip.interactionCallback(interaction, 8, { choices = json.array(list) }, callback)
+end
+
+-- The choices that match what the user typed, for autocomplete. choices: plain strings,
+-- numbers or { name, value }. Names that START with the text come first, then names that
+-- contain it (case-insensitive). At most `max` (default 25) are returned.
+function disFlip.filterChoices(choices, typed, max)
+    max = math.min(tonumber(max) or 25, 25)
+    typed = tostring(typed == nil and "" or typed):lower()
+    local starts, contains = {}, {}
+    for _, c in ipairs(choices or {}) do
+        local name = type(c) == "table" and tostring(c.name) or tostring(c)
+        local low = name:lower()
+        if typed == "" or low:sub(1, #typed) == typed then
+            starts[#starts + 1] = c
+        elseif low:find(typed, 1, true) then
+            contains[#contains + 1] = c
+        end
+    end
+    local out = {}
+    for _, c in ipairs(starts) do if #out < max then out[#out + 1] = c end end
+    for _, c in ipairs(contains) do if #out < max then out[#out + 1] = c end end
+    return out
 end
 
 function disFlip.interactionEditOriginal(interaction, payload, callback)
@@ -3950,6 +4056,35 @@ function Ctx:Autocomplete(choices, callback)
     return disFlip.interactionAutocomplete(self.interaction, choices, ackDone(self, callback))
 end
 
+-- Answer an autocomplete with the entries of `choices` that match what the user has typed
+function Ctx:AutocompleteFrom(choices, callback)
+    local typed = self.focused and self.focused.value
+    return self:Autocomplete(disFlip.filterChoices(choices, typed), callback)
+end
+
+-- Shortcuts for the resolved objects of an option
+function Ctx:GetUser(name) local u, m = self:GetResolved(name); return u, m end
+function Ctx:GetChannel(name) return (self:GetResolved(name)) end
+function Ctx:GetRole(name) return (self:GetResolved(name)) end
+function Ctx:GetAttachment(name) return (self:GetResolved(name)) end
+
+function Ctx:IsGuild() return self.guild_id ~= nil end
+
+-- Guards for handlers. They answer the user (ephemeral) and return false when the check
+-- fails, so a handler can stop: if not ctx:RequireGuild() then return end
+function Ctx:RequireGuild(message)
+    if self.guild_id then return true end
+    self:Reply(message or "This only works in a server.", true)
+    return false
+end
+
+-- The invoking member must have the permission (name or number, see disFlip.permissions).
+function Ctx:RequirePermission(flag, message)
+    if self:HasPermission(flag) then return true end
+    self:Reply(message or ("You need the " .. tostring(flag) .. " permission for this."), true)
+    return false
+end
+
 -- Send an ordinary message into the channel of the interaction (needs the bot token)
 function Ctx:Send(payload, callback)
     if not self.channel_id then
@@ -4064,7 +4199,8 @@ function Router:handle(interaction)
         end)
     end
 
-    local ok = safeCall(fn, ctx)
+    local label = "handler of interaction " .. tostring(ctx.name or ctx.customId or interaction.type)
+    local ok = safeCallNamed(label, fn, ctx)
     if not ok and not ctx.acked and self.errorReply and needsAck then
         ctx:Reply(self.errorReply, true)
     end
