@@ -31,6 +31,14 @@ disFlip.debug = false
 -- How many times a request is retried after HTTP 429 before the 429 is reported.
 disFlip.maxRetries = 5
 
+-- At most this many requests wait in one rate limit bucket. A request that does not
+-- fit is failed at once (status 0, data.error = "queue_full") instead of growing
+-- memory without bound while Discord is limiting the bot.
+disFlip.maxQueueSize = 1000
+
+-- Set to false to silence the notes about deprecated functions.
+disFlip.deprecationWarnings = true
+
 ----------------------------------------------------------------------
 -- Small helpers
 ----------------------------------------------------------------------
@@ -53,15 +61,57 @@ local function warn(...)
     print("[DisFlip] " .. table.concat(parts, " "))
 end
 
--- Run user code without letting its errors break the library.
-local function safeCall(fn, ...)
+-- Optional function(err, label, traceback) called whenever user code (a callback,
+-- hook or command handler) raises an error. Errors inside it are ignored.
+disFlip.onError = nil
+
+local function tracebackHandler(e)
+    return { err = tostring(e), trace = debug.traceback("", 2) }
+end
+
+-- Run user code without letting its errors break the library. The error is
+-- logged with ErrorNoHalt (including where it happened); `label` says what
+-- was running ("callback", "hook MESSAGE_CREATE", ...).
+local function safeCallNamed(label, fn, ...)
     local args, n = { ... }, select("#", ...)
-    local ok, err = pcall(function() return fn(unpack(args, 1, n)) end)
+    local ok, res = xpcall(function() return fn(unpack(args, 1, n)) end, tracebackHandler)
     if not ok then
-        local msg = "[DisFlip] error in callback: " .. tostring(err) .. "\n"
+        local msg = "[DisFlip] error in " .. label .. ": " .. res.err .. res.trace .. "\n"
         if ErrorNoHalt then ErrorNoHalt(msg) else print(msg) end
+        local handler = disFlip.onError
+        if type(handler) == "function" then pcall(handler, res.err, label, res.trace) end
     end
     return ok
+end
+
+local function safeCall(fn, ...)
+    return safeCallNamed("callback", fn, ...)
+end
+
+-- Printed once per process, used for deprecation notes.
+local warnedOnce = {}
+local function warnOnce(key, ...)
+    if warnedOnce[key] or disFlip.deprecationWarnings == false then return end
+    warnedOnce[key] = true
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    print("[DisFlip] " .. table.concat(parts, " "))
+end
+
+-- Cut a string to at most `max` characters (not bytes: a UTF-8 sequence is never cut in half).
+local function clip(s, max)
+    s = tostring(s)
+    local len = #s
+    local chars, i = 0, 1
+    while i <= len do
+        chars = chars + 1
+        if chars > max then
+            return s:sub(1, i - 1)
+        end
+        local b = s:byte(i)
+        i = i + (b >= 240 and 4 or b >= 224 and 3 or b >= 192 and 2 or 1)
+    end
+    return s
 end
 
 
@@ -486,7 +536,8 @@ local function send(bucket, job)
     local headers = copy(job.headers)
     if not job.noAuth then headers["Authorization"] = authHeader(job.token) end
     headers["User-Agent"] = disFlip.userAgent or userAgent
-    if job.reason then headers["X-Audit-Log-Reason"] = disFlip.urlEncode(job.reason) end
+    -- Discord keeps at most 512 characters of the reason
+    if job.reason then headers["X-Audit-Log-Reason"] = disFlip.urlEncode(clip(job.reason, 512)) end
 
     local body, ctype
     if type(job.body) == "table" then
@@ -549,8 +600,18 @@ end
 --                 completes asynchronously) if Discord announced a rate limit.
 --   callback(success: boolean, data: table, status: number, headers: table)
 function disFlip.request(token, opts, callback)
+    if type(opts) ~= "table" then error("disFlip.request: opts must be a table, got " .. type(opts), 2) end
+    if callback ~= nil and type(callback) ~= "function" then
+        error("disFlip.request: the callback must be a function, got " .. type(callback), 2)
+    end
+    if type(opts.path) ~= "string" or opts.path:sub(1, 1) ~= "/" then
+        error("disFlip.request: opts.path must be a string starting with '/', got " .. tostring(opts.path), 2)
+    end
+    if not opts.noAuth and (type(token) ~= "string" or bareToken(token):find("^%s*$")) then
+        error("disFlip.request: a bot token (a non-empty string) is required, got " .. type(token), 2)
+    end
     local method = (opts.method or "GET"):upper()
-    local path = opts.path or ""
+    local path = opts.path
     if opts.query then path = path .. disFlip.buildQuery(opts.query) end
     local routeKey, major = routeOf(method, path)
 
@@ -593,10 +654,36 @@ function disFlip.request(token, opts, callback)
         job.urgent = nil
     end
 
+    if #bucket.queue >= (disFlip.maxQueueSize or math.huge) then
+        local msg = "request queue is full (" .. #bucket.queue .. " waiting for " .. bucket.key .. ")"
+        if not job.callback then warn(job.method .. " " .. job.path .. " dropped: " .. msg) end
+        finishJob(job, false, { error = "queue_full", message = msg }, 0, {})
+        return
+    end
     bucket.queue[#bucket.queue + 1] = job
     job.syncPump = true
     pump(bucket)
     job.syncPump = nil
+end
+
+-- Fail every request of this token that is still waiting in a queue (requests
+-- already sent are not affected). Returns how many were cancelled. Used by bot:Shutdown.
+function disFlip.cancelQueued(token)
+    local id_, n, seen = tokenIdOf(token), 0, {}
+    for _, b in pairs(routeBuckets) do
+        if not seen[b] then
+            seen[b] = true
+            for i = #b.queue, 1, -1 do
+                local job = b.queue[i]
+                if job.tokenId == id_ then
+                    table.remove(b.queue, i)
+                    n = n + 1
+                    finishJob(job, false, { error = "cancelled", message = "request cancelled" }, 0, {})
+                end
+            end
+        end
+    end
+    return n
 end
 
 -- number of requests waiting in the queue (for diagnostics and tests)
@@ -1035,22 +1122,6 @@ end
 
 local EMBED_LIMITS = { title = 256, description = 4096, footer = 2048, author = 256, fieldName = 256, fieldValue = 1024, fields = 25, total = 6000 }
 disFlip.embedLimits = EMBED_LIMITS
-
-local function clip(s, max)
-    s = tostring(s)
-    -- count characters, not bytes: never cut a UTF-8 sequence in half
-    local len = #s
-    local chars, i = 0, 1
-    while i <= len do
-        chars = chars + 1
-        if chars > max then
-            return s:sub(1, i - 1)
-        end
-        local b = s:byte(i)
-        i = i + (b >= 240 and 4 or b >= 224 and 3 or b >= 192 and 2 or 1)
-    end
-    return s
-end
 
 local EmbedMT = {}
 EmbedMT.__index = EmbedMT
