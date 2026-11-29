@@ -27,7 +27,7 @@ end
 
 function dsBot_mt.__newindex(self, key, value)
     if isProtected(key) then
-        error("You cannot overwrite bot protected key: " .. key, 2)
+        error("[DisFlip] You cannot overwrite bot protected key: " .. key, 2)
     end
     rawset(self, key, value)
 end
@@ -36,10 +36,10 @@ end
 -- dsBot(token, guildId)  bot with a default guild (used by createChannel, GetGuildMembers, Kick ...)
 function dsBot_mt.__call(_, token, guild)
     if type(token) ~= "string" or token:gsub("^Bot ", ""):find("^%s*$") then
-        error("dsBot(token, guildId): the bot token has to be a non-empty string, got " .. type(token), 2)
+        error("[DisFlip] dsBot(token, guildId): the bot token has to be a non-empty string, got " .. type(token), 2)
     end
     if guild ~= nil and type(guild) ~= "string" and type(guild) ~= "number" then
-        error("dsBot(token, guildId): the guild id has to be a string, got " .. type(guild), 2)
+        error("[DisFlip] dsBot(token, guildId): the guild id has to be a string, got " .. type(guild), 2)
     end
     local self = setmetatable({}, dsBot_mt)
     protected[self] = { p__token = token, p__hooks = {}, p__awaits = {}, p__router = disFlip.createRouter(token) }
@@ -47,12 +47,12 @@ function dsBot_mt.__call(_, token, guild)
     rawset(self, "commandDefs", {})
     local ok = self:Auth()
     if ok == false then
-        error("disFlip bot can't auth()!", 2)
+        error("[DisFlip] dsBot: can't auth(), Discord rejected the token", 2)
     end
     -- ok == nil: the answer is still on its way (Discord asked us to wait). The
     -- bot is usable, bot.user / bot.id are filled in when it arrives.
     if disFlip.debug then
-        print("Bot " .. (ok and "authorized" or "created, authorization pending") .. (guild and (" for guild " .. tostring(guild)) or ""))
+        print("[DisFlip] bot " .. (ok and "authorized" or "created, authorization pending") .. (guild and (" for guild " .. tostring(guild)) or ""))
     end
     return self
 end
@@ -74,7 +74,7 @@ function dsBot:Auth(callback)
             self.id = res.id
         else
             ok = false
-            print("Auth failed: " .. util.TableToJSON(res or {}))
+            print("[DisFlip] auth failed: " .. util.TableToJSON(res or {}))
         end
         if callback then callback(ok) end
     end)
@@ -84,7 +84,7 @@ end
 -- The default guild, or an error if the bot has none (use bot:Guild(id))
 function dsBot:_guild()
     if not self.guild then
-        error("this bot has no default guild: pass one to dsBot(token, guildId) or use bot:Guild(id):Method()", 3)
+        error("[DisFlip] this bot has no default guild: pass one to dsBot(token, guildId) or use bot:Guild(id):Method()", 3)
     end
     return self.guild
 end
@@ -273,7 +273,7 @@ end
 function dsBot:initWss(intents, opts)
     opts = opts or {}
     if intents ~= nil and type(intents) ~= "number" then
-        error("initWss: intents must be a number (add up disFlip.intents.*), got " .. type(intents), 2)
+        error("[DisFlip] initWss: intents must be a number (add up disFlip.intents.*), got " .. type(intents), 2)
     end
     if self.con then
         self.con:close()
@@ -322,15 +322,15 @@ end
 function dsBot:AddHook(name, a, b)
     local id, fn = a, b
     if type(a) == "function" or (type(a) == "table" and b == nil) then fn, id = a, nil end
-    if type(fn) ~= "function" and type(fn) ~= "table" then error("AddHook needs a function (or a list of functions)", 2) end
+    if type(fn) ~= "function" and type(fn) ~= "table" then error("[DisFlip] AddHook needs a function (or a list of functions)", 2) end
     if type(fn) == "table" then
-        if #fn == 0 then error("AddHook got an empty list of functions", 2) end
+        if #fn == 0 then error("[DisFlip] AddHook got an empty list of functions", 2) end
         for i, f in ipairs(fn) do
-            if type(f) ~= "function" then error("AddHook: item " .. i .. " of the handler list is not a function", 2) end
+            if type(f) ~= "function" then error("[DisFlip] AddHook: item " .. i .. " of the handler list is not a function", 2) end
         end
     end
     if type(name) ~= "table" and (type(name) ~= "string" or name == "") then
-        error("AddHook: the event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), 2)
+        error("[DisFlip] AddHook: the event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), 2)
     end
     local hid = id
     if hid == nil then
@@ -346,7 +346,7 @@ end
 
 -- bot:AddHooks({ MESSAGE_CREATE = fn, READY = { fn1, fn2 } }) -> { EVENT = id }
 function dsBot:AddHooks(map)
-    if type(map) ~= "table" then error("AddHooks needs a table { EVENT = function | list }", 2) end
+    if type(map) ~= "table" then error("[DisFlip] AddHooks needs a table { EVENT = function | list }", 2) end
     local ids = {}
     for event, fn in pairs(map) do ids[event] = self:AddHook(event, fn) end
     return ids
@@ -399,18 +399,18 @@ function dsBot:OnReaction(fn, opts) return onEvent(self, "reaction", fn, opts) e
 -- fields that must be equal). callback(data) or callback(nil, "timeout").
 -- Inside a coroutine, leave the callback out: data = bot:WaitFor(...)
 function dsBot:WaitFor(event, filter, timeout, callback)
-    if not self.con then error("call bot:initWss() before WaitFor", 2) end
+    if not self.con then error("[DisFlip] call bot:initWss() before WaitFor", 2) end
     return self.con:WaitFor(event, filter, timeout, callback)
 end
 
 -- status: online | idle | dnd | invisible; activity: text, disFlip.activity(...) or a list
 function dsBot:SetPresence(status, activity, opts)
-    if not self.con then error("call bot:initWss() before SetPresence", 2) end
+    if not self.con then error("[DisFlip] call bot:initWss() before SetPresence", 2) end
     return self.con:setPresence(status, activity, opts)
 end
 
 function dsBot:RequestGuildMembers(guild, opts, callback)
-    if not self.con then error("call bot:initWss() before RequestGuildMembers", 2) end
+    if not self.con then error("[DisFlip] call bot:initWss() before RequestGuildMembers", 2) end
     return self.con:requestGuildMembers(guild or self:_guild(), opts, callback)
 end
 

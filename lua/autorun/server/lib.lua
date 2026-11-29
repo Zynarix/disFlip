@@ -10,13 +10,13 @@ local api = "https://discord.com/api/v10"
 local wss = "wss://gateway.discord.gg/?v=10&encoding=json"
 
 if not reqwest then
-    return print("reqwest.dll not found")
+    return print("[DisFlip] reqwest not found: install gmsv_reqwest (see README, Requirements)")
 end
 
 -- The REST half of the library works without gwsockets, only the Gateway needs it.
 local hasGateway = GWSockets ~= nil
 if not hasGateway then
-    print("gwsockets.dll not found, Discord Gateway features are disabled")
+    print("[DisFlip] gwsockets not found: the Gateway is disabled, REST still works (see README, Requirements)")
 end
 
 local disFlip = {}
@@ -231,18 +231,24 @@ local function now()
     return (SysTime and SysTime()) or CurTime()
 end
 
-local function dlog(...)
-    if not disFlip.debug then return end
+-- Every line the library prints starts with "[DisFlip]".
+local function say(...)
     local parts = {}
     for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
     print("[DisFlip] " .. table.concat(parts, " "))
 end
 
+-- Printed only with disFlip.debug = true.
+local function dlog(...)
+    if disFlip.debug then say(...) end
+end
+
 -- Always printed, used when something fails and nobody can be told through a callback.
-local function warn(...)
-    local parts = {}
-    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
-    print("[DisFlip] " .. table.concat(parts, " "))
+local warn = say
+
+-- Error report that cannot be swallowed: ErrorNoHalt shows where it came from in GMod.
+local function reportError(msg)
+    if ErrorNoHalt then ErrorNoHalt(msg) else print(msg) end
 end
 
 -- Optional function(err, label, traceback) called whenever user code (a callback,
@@ -260,8 +266,7 @@ local function safeCallNamed(label, fn, ...)
     local args, n = { ... }, select("#", ...)
     local ok, res = xpcall(function() return fn(unpack(args, 1, n)) end, tracebackHandler)
     if not ok then
-        local msg = "[DisFlip] error in " .. label .. ": " .. res.err .. res.trace .. "\n"
-        if ErrorNoHalt then ErrorNoHalt(msg) else print(msg) end
+        reportError("[DisFlip] error in " .. label .. ": " .. res.err .. res.trace .. "\n")
         local handler = disFlip.onError
         if type(handler) == "function" then pcall(handler, res.err, label, res.trace) end
     end
@@ -279,9 +284,7 @@ local function warnOnce(key, ...)
     if warnedCount >= 200 then warnedOnce, warnedCount = {}, 0 end -- never grow without bound
     warnedOnce[key] = true
     warnedCount = warnedCount + 1
-    local parts = {}
-    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
-    print("[DisFlip] " .. table.concat(parts, " "))
+    say(...)
 end
 
 -- Note about a deprecated function, once per process (disFlip.deprecationWarnings = false hides it).
@@ -431,7 +434,7 @@ end
 
 local function encode(v, depth)
     depth = depth or 0
-    if depth > 64 then error("disFlip.json.encode: structure too deep (cyclic?)", 0) end
+    if depth > 64 then error("[DisFlip] disFlip.json.encode: structure too deep (cyclic?)", 0) end
     local tv = type(v)
     if v == nil or v == NULL then return "null" end
     if tv == "string" then return encodeString(v) end
@@ -801,15 +804,15 @@ end
 --                 completes asynchronously) if Discord announced a rate limit.
 --   callback(success: boolean, data: table, status: number, headers: table)
 function disFlip.request(token, opts, callback)
-    if type(opts) ~= "table" then error("disFlip.request: opts must be a table, got " .. type(opts), 2) end
+    if type(opts) ~= "table" then error("[DisFlip] disFlip.request: opts must be a table, got " .. type(opts), 2) end
     if callback ~= nil and type(callback) ~= "function" then
-        error("disFlip.request: the callback must be a function, got " .. type(callback), 2)
+        error("[DisFlip] disFlip.request: the callback must be a function, got " .. type(callback), 2)
     end
     if type(opts.path) ~= "string" or opts.path:sub(1, 1) ~= "/" then
-        error("disFlip.request: opts.path must be a string starting with '/', got " .. tostring(opts.path), 2)
+        error("[DisFlip] disFlip.request: opts.path must be a string starting with '/', got " .. tostring(opts.path), 2)
     end
     if not opts.noAuth and (type(token) ~= "string" or bareToken(token):find("^%s*$")) then
-        error("disFlip.request: a bot token (a non-empty string) is required, got " .. type(token), 2)
+        error("[DisFlip] disFlip.request: a bot token (a non-empty string) is required, got " .. type(token), 2)
     end
     local method = (opts.method or "GET"):upper()
     local path = opts.path
@@ -921,11 +924,11 @@ local function path(...)
     for i = 1, select("#", ...) do
         local v = (select(i, ...))
         if v == nil or v == "" then
-            error("disFlip: missing id in REST path (argument " .. i .. " of " .. select("#", ...) .. " is " .. tostring(v) .. ")", 3)
+            error("[DisFlip] missing id in REST path (argument " .. i .. " of " .. select("#", ...) .. " is " .. tostring(v) .. ")", 3)
         end
         v = tostring(v)
         if not v:find("^[%w_%.@:%%%-]+$") then
-            error("disFlip: invalid id '" .. v .. "': ids are digits (as a string), names contain only letters, digits and _ - . @", 3)
+            error("[DisFlip] invalid id '" .. v .. "': ids are digits (as a string), names contain only letters, digits and _ - . @", 3)
         end
         parts[i] = v
     end
@@ -939,7 +942,7 @@ local function legacyLog(label, hasCallback)
         if ok then
             dlog(label .. " OK, HTTP " .. tostring(status))
         elseif not hasCallback then
-            warn(label .. " error: HTTP " .. tostring(status) .. " " .. json.encode(data))
+            warn(label .. " failed: HTTP " .. tostring(status) .. " " .. json.encode(data))
         end
     end
 end
@@ -1039,7 +1042,7 @@ local function enforceLimits(out)
     local problems = disFlip.validatePayload(out)
     if #problems == 0 then return out end
     local text = table.concat(problems, "; ")
-    if mode == "error" then error("disFlip: message payload breaks a Discord limit: " .. text, 4) end
+    if mode == "error" then error("[DisFlip] message payload breaks a Discord limit: " .. text, 4) end
     warnOnce("limit:" .. text, "message payload breaks a Discord limit: " .. text)
     if mode == "truncate" then
         local L = disFlip.limits
@@ -1067,7 +1070,7 @@ end
 function disFlip.splitMessage(text, limit)
     text = tostring(text == nil and "" or text)
     limit = tonumber(limit) or disFlip.limits.content
-    if limit < 1 then error("splitMessage: limit must be at least 1", 2) end
+    if limit < 1 then error("[DisFlip] splitMessage: limit must be at least 1", 2) end
     local parts = {}
     while strlen(text) > limit do
         local head = clip(text, limit)
@@ -1134,13 +1137,12 @@ local function toPayload(p)
     return enforceLimits(out)
 end
 
--- Optional-argument helper: (reason?, callback?)
-local function reasonCb(a, b)
+-- Optional middle argument: f(x?, callback?) called as f(callback) leaves x nil.
+-- Used for (reason?, callback?) and (ephemeral?, callback?).
+local function optional(a, b)
     if type(a) == "function" then return nil, a end
     return a, b
 end
-
-local function id(x) return tostring(x) end
 
 local function simple(label, token, method, p, body, callback, extra)
     call(token, method, p, body, chain(label, callback), extra)
@@ -1160,7 +1162,7 @@ end
 -- original message was deleted meanwhile.
 function disFlip.replyMessage(token, channel, message, payload, callback)
     local p = toPayload(payload)
-    p.message_reference = { message_id = id(message), channel_id = id(channel), fail_if_not_exists = false }
+    p.message_reference = { message_id = tostring(message), channel_id = tostring(channel), fail_if_not_exists = false }
     if p.mention_author == false and p.allowed_mentions == nil then
         p.allowed_mentions = disFlip.allowedMentions({ parse = { "users", "roles", "everyone" }, replied_user = false })
     end
@@ -1189,7 +1191,7 @@ function disFlip.editMessage(token, channel, message, payload, callback)
 end
 
 function disFlip.deleteMessage(token, channel, message, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Delete message", token, "DELETE", path("channels", channel, "messages", message), nil, callback, { reason = reason })
 end
 
@@ -1197,7 +1199,7 @@ end
 -- (which the API refuses) are skipped, and more than 100 ids are split into
 -- several requests. callback(success, { deleted = n, skipped = { ids } }, status)
 function disFlip.bulkDelete(token, channel, ids, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     local seen, list, skipped = {}, {}, {}
     local limit = os.time() - 14 * 86400 + 60
     for _, mid in ipairs(ids or {}) do
@@ -1254,7 +1256,7 @@ end
 -- What the reaction endpoints want: the unicode emoji itself or "name:id".
 -- Accepts <:name:id> (copied from message content) as well.
 local function reactionEmoji(emoji)
-    if emoji == nil or tostring(emoji) == "" then error("an emoji is required", 3) end
+    if emoji == nil or tostring(emoji) == "" then error("[DisFlip] an emoji is required", 3) end
     local e = disFlip.parseEmoji(emoji)
     if e then return e.name .. ":" .. e.id end
     return tostring(emoji)
@@ -1298,12 +1300,12 @@ function disFlip.getReactions(token, channel, message, emoji, opts, callback)
 end
 
 function disFlip.pinMessage(token, channel, message, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Pin message", token, "PUT", path("channels", channel, "messages", "pins", message), nil, callback, { reason = reason })
 end
 
 function disFlip.unpinMessage(token, channel, message, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Unpin message", token, "DELETE", path("channels", channel, "messages", "pins", message), nil, callback, { reason = reason })
 end
 
@@ -1354,28 +1356,28 @@ end
 
 -- Generic member edit (nick, roles, mute, deaf, channel_id, communication_disabled_until)
 function disFlip.editMember(token, guild, user, data, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Edit member", token, "PATCH", path("guilds", guild, "members", user), data, callback, { reason = reason })
 end
 
 -- nick = nil resets the nickname
 function disFlip.setNickname(token, guild, user, nick, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     disFlip.editMember(token, guild, user, { nick = nick == nil and NULL or tostring(nick) }, reason, callback)
 end
 
 function disFlip.addRole(token, guild, user, role, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Add role", token, "PUT", path("guilds", guild, "members", user, "roles", role), nil, callback, { reason = reason })
 end
 
 function disFlip.removeRole(token, guild, user, role, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Remove role", token, "DELETE", path("guilds", guild, "members", user, "roles", role), nil, callback, { reason = reason })
 end
 
 function disFlip.kickMember(token, guild, user, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Kick", token, "DELETE", path("guilds", guild, "members", user), nil, callback, { reason = reason })
 end
 
@@ -1390,7 +1392,7 @@ function disFlip.banMember(token, guild, user, opts, callback)
 end
 
 function disFlip.unbanMember(token, guild, user, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Unban", token, "DELETE", path("guilds", guild, "bans", user), nil, callback, { reason = reason })
 end
 
@@ -1403,7 +1405,7 @@ end
 
 -- Time a member out for `seconds` (max 28 days). seconds = nil / 0 removes the timeout.
 function disFlip.timeoutMember(token, guild, user, seconds, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     local until_ = NULL
     if seconds and seconds > 0 then
         seconds = math.min(seconds, 28 * 86400)
@@ -1414,7 +1416,7 @@ end
 
 -- DM channel with a user. callback(success, channel)
 function disFlip.createDM(token, user, callback)
-    simple("Create DM", token, "POST", "/users/@me/channels", { recipient_id = id(user) }, callback)
+    simple("Create DM", token, "POST", "/users/@me/channels", { recipient_id = tostring(user) }, callback)
 end
 
 -- Open a DM and send a message to it. payload: string or table.
@@ -1456,7 +1458,7 @@ end
 -- Modify a channel (name, topic, parent_id, position, permission_overwrites, archived, locked, ...).
 -- Use disFlip.null to clear a field such as parent_id.
 function disFlip.editChannel(token, channel, data, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     local body = copy(data)
     if body.parent_id ~= nil and body.parent_id ~= NULL then body.parent_id = tostring(body.parent_id) end
     simple("Edit channel", token, "PATCH", path("channels", channel), body, callback, { reason = reason })
@@ -1614,7 +1616,7 @@ function disFlip.editRole(token, guild, role, opts, callback)
 end
 
 function disFlip.deleteRole(token, guild, role, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Delete role", token, "DELETE", path("guilds", guild, "roles", role), nil, callback, { reason = reason })
 end
 
@@ -1636,7 +1638,7 @@ function disFlip.getGuildInvites(token, guild, callback)
 end
 
 function disFlip.deleteInvite(token, code, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Delete invite", token, "DELETE", path("invites", code), nil, callback, { reason = reason })
 end
 
@@ -1646,12 +1648,12 @@ end
 
 -- image: a data URI ("data:image/png;base64,....")
 function disFlip.createEmoji(token, guild, name, image, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Create emoji", token, "POST", path("guilds", guild, "emojis"), { name = tostring(name), image = image, roles = json.array({}) }, callback, { reason = reason })
 end
 
 function disFlip.deleteEmoji(token, guild, emoji, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Delete emoji", token, "DELETE", path("guilds", guild, "emojis", emoji), nil, callback, { reason = reason })
 end
 
@@ -1665,13 +1667,13 @@ end
 
 -- Edit the guild (name, verification_level, ...)
 function disFlip.editGuild(token, guild, data, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     simple("Edit guild", token, "PATCH", path("guilds", guild), data, callback, { reason = reason })
 end
 
 -- Move a member into a voice channel (nil / null disconnects them)
 function disFlip.moveMember(token, guild, user, channel, reason, callback)
-    reason, callback = reasonCb(reason, callback)
+    reason, callback = optional(reason, callback)
     disFlip.editMember(token, guild, user, { channel_id = channel == nil and NULL or tostring(channel) }, reason, callback)
 end
 
@@ -1806,7 +1808,7 @@ function disFlip.awaitMsg(token, chan, callback)
     deprecated("awaitMsg", "disFlip.awaitMsg is deprecated: it polls the REST API once a second. " ..
         "Use the gateway instead: gateway:WaitFor(\"MESSAGE_CREATE\", { channel_id = ... }, timeout, callback) " ..
         "(bot:WaitFor). Set disFlip.deprecationWarnings = false to hide this note.")
-    if type(callback) ~= "function" then error("awaitMsg: the callback must be a function", 2) end
+    if type(callback) ~= "function" then error("[DisFlip] awaitMsg: the callback must be a function", 2) end
     local newest
     local busy = false
     local name = "disFlipMsgAwait" .. tostring(chan) .. tostring(math.Round(CurTime(), 0)) .. "_" .. tostring(math.random(1, 1e9))
@@ -1971,7 +1973,7 @@ function EmbedMT:setImage(url) self.image = { url = tostring(url) }; return self
 function EmbedMT:addField(name, value, inline)
     self.fields = self.fields or {}
     if #self.fields >= EMBED_LIMITS.fields then
-        error("an embed can have at most " .. EMBED_LIMITS.fields .. " fields", 2)
+        error("[DisFlip] an embed can have at most " .. EMBED_LIMITS.fields .. " fields", 2)
     end
     self.fields[#self.fields + 1] = {
         name = clip(name, EMBED_LIMITS.fieldName),
@@ -1984,7 +1986,7 @@ end
 -- Number of characters Discord counts against the 6000 limit
 function EmbedMT:length()
     local n = 0
-    local function add(s) if s then n = n + #clip(s, 1e9):gsub("[\128-\191]", "") end end
+    local function add(s) if s then n = n + strlen(s) end end
     add(self.title); add(self.description)
     if self.footer then add(self.footer.text) end
     if self.author then add(self.author.name) end
@@ -2029,17 +2031,17 @@ function disFlip.button(label, style, idOrUrl, opts)
     opts = opts or {}
     if type(style) == "string" then
         local s = disFlip.buttonStyles[style:upper()]
-        if not s then error("unknown button style: " .. style, 2) end
+        if not s then error("[DisFlip] unknown button style: " .. style, 2) end
         style = s
     end
     style = style or 1
-    if idOrUrl == nil or idOrUrl == "" then error("a button needs a custom_id (or a url for link buttons)", 2) end
+    if idOrUrl == nil or idOrUrl == "" then error("[DisFlip] a button needs a custom_id (or a url for link buttons)", 2) end
     local b = { type = CT.BUTTON, style = style }
     if label ~= nil then b.label = clip(label, 80) end
     if style == 5 then
         b.url = tostring(idOrUrl)
     else
-        if #tostring(idOrUrl) > 100 then error("custom_id is longer than 100 characters", 2) end
+        if #tostring(idOrUrl) > 100 then error("[DisFlip] custom_id is longer than 100 characters", 2) end
         b.custom_id = tostring(idOrUrl)
     end
     if opts.emoji then b.emoji = emojiOf(opts.emoji) end
@@ -2058,11 +2060,11 @@ end
 
 local function selectBase(kind, customId, opts)
     opts = opts or {}
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 3) end
+    if #tostring(customId) > 100 then error("[DisFlip] custom_id is longer than 100 characters", 3) end
     local s = { type = kind, custom_id = tostring(customId) }
-    if opts.min_values and (opts.min_values < 0 or opts.min_values > 25) then error("min_values must be between 0 and 25", 3) end
-    if opts.max_values and (opts.max_values < 1 or opts.max_values > 25) then error("max_values must be between 1 and 25", 3) end
-    if opts.min_values and opts.max_values and opts.min_values > opts.max_values then error("min_values is larger than max_values", 3) end
+    if opts.min_values and (opts.min_values < 0 or opts.min_values > 25) then error("[DisFlip] min_values must be between 0 and 25", 3) end
+    if opts.max_values and (opts.max_values < 1 or opts.max_values > 25) then error("[DisFlip] max_values must be between 1 and 25", 3) end
+    if opts.min_values and opts.max_values and opts.min_values > opts.max_values then error("[DisFlip] min_values is larger than max_values", 3) end
     if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 150) end
     for _, k in ipairs({ "placeholder", "min_values", "max_values", "disabled", "required", "default_values" }) do
         if opts[k] ~= nil then s[k] = opts[k] end
@@ -2079,7 +2081,7 @@ function disFlip.stringSelect(customId, options, opts)
     for i, o in ipairs(options or {}) do
         if type(o) == "table" then s.options[i] = o else s.options[i] = disFlip.selectOption(o, o) end
     end
-    if #s.options == 0 or #s.options > 25 then error("a string select needs 1 to 25 options", 2) end
+    if #s.options == 0 or #s.options > 25 then error("[DisFlip] a string select needs 1 to 25 options", 2) end
     return s
 end
 
@@ -2097,13 +2099,13 @@ end
 function disFlip.textInput(customId, label, style, opts)
     opts = opts or {}
     if style == nil or style == "short" then style = 1 elseif style == "paragraph" then style = 2 end
-    if style ~= 1 and style ~= 2 then error("text input style must be \"short\" or \"paragraph\"", 2) end
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    if style ~= 1 and style ~= 2 then error("[DisFlip] text input style must be \"short\" or \"paragraph\"", 2) end
+    if #tostring(customId) > 100 then error("[DisFlip] custom_id is longer than 100 characters", 2) end
     if opts.max_length and (opts.max_length < 1 or opts.max_length > 4000) then
-        error("text input max_length must be between 1 and 4000", 2)
+        error("[DisFlip] text input max_length must be between 1 and 4000", 2)
     end
     if opts.min_length and (opts.min_length < 0 or opts.min_length > 4000 or (opts.max_length and opts.min_length > opts.max_length)) then
-        error("text input min_length must be between 0 and max_length (at most 4000)", 2)
+        error("[DisFlip] text input min_length must be between 0 and max_length (at most 4000)", 2)
     end
     if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 100) end
     if opts.value then opts = copy(opts); opts.value = clip(opts.value, opts.max_length or 4000) end
@@ -2119,13 +2121,13 @@ end
 function disFlip.actionRow(...)
     local items = { ... }
     if #items == 1 and type(items[1]) == "table" and items[1].type == nil and items[1][1] ~= nil then items = items[1] end
-    if #items == 0 then error("an action row cannot be empty", 2) end
+    if #items == 0 then error("[DisFlip] an action row cannot be empty", 2) end
     local buttons, selects = 0, 0
     for _, c in ipairs(items) do
         if c.type == CT.BUTTON then buttons = buttons + 1 else selects = selects + 1 end
     end
     if selects > 1 or (selects == 1 and buttons > 0) or buttons > 5 then
-        error("an action row holds up to 5 buttons or a single select menu", 2)
+        error("[DisFlip] an action row holds up to 5 buttons or a single select menu", 2)
     end
     local row = { type = CT.ACTION_ROW, components = {} }
     for i, c in ipairs(items) do
@@ -2155,7 +2157,7 @@ end
 --       disFlip.textInput("where", "Where?")
 --   })
 function disFlip.modal(customId, title, components)
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    if #tostring(customId) > 100 then error("[DisFlip] custom_id is longer than 100 characters", 2) end
     local out = {}
     for i, c in ipairs(components or {}) do
         if c.type == CT.LABEL or c.type == CT.ACTION_ROW then
@@ -2164,7 +2166,7 @@ function disFlip.modal(customId, title, components)
             out[i] = disFlip.label(labelOf[c] or c.custom_id, c)
         end
     end
-    if #out == 0 or #out > 5 then error("a modal holds 1 to 5 components", 2) end
+    if #out == 0 or #out > 5 then error("[DisFlip] a modal holds 1 to 5 components", 2) end
     return { custom_id = tostring(customId), title = clip(title, 45), components = out }
 end
 
@@ -2519,7 +2521,7 @@ disFlip.knownEvents = KNOWN_EVENTS
 -- "message_create" -> "MESSAGE_CREATE"; "*" stays. Errors for anything that is not a name.
 local function eventName(name, level)
     if type(name) ~= "string" or name == "" then
-        error("an event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), level or 3)
+        error("[DisFlip] an event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), level or 3)
     end
     if name == "*" then return name end
     name = name:upper()
@@ -2545,7 +2547,7 @@ function Gateway:AddHook(event, a, b)
     else
         hid, fn = a, b
     end
-    if type(fn) ~= "function" and type(fn) ~= "table" then error("AddHook needs a function (or a list of functions)", 2) end
+    if type(fn) ~= "function" and type(fn) ~= "table" then error("[DisFlip] AddHook needs a function (or a list of functions)", 2) end
     if hid == nil then
         -- anonymous hook: a nil id must never match (and replace) another hook
         hookSeq = hookSeq + 1
@@ -2558,14 +2560,14 @@ function Gateway:AddHook(event, a, b)
     event = eventName(event, 2)
     local fns, group = fn, nil
     if type(fn) == "function" then fns = { fn } else group = hid end
-    if #fns == 0 then error("AddHook got an empty list of functions", 2) end
+    if #fns == 0 then error("[DisFlip] AddHook got an empty list of functions", 2) end
     local list = self.hooks[event]
     if not list then
         list = {}
         self.hooks[event] = list
     end
     for i, f in ipairs(fns) do
-        if type(f) ~= "function" then error("AddHook: item " .. i .. " of the handler list is not a function", 2) end
+        if type(f) ~= "function" then error("[DisFlip] AddHook: item " .. i .. " of the handler list is not a function", 2) end
         local id_ = group and (hid .. "#" .. i) or hid
         local found = false
         for _, h in ipairs(list) do
@@ -2579,7 +2581,7 @@ Gateway.on = Gateway.AddHook
 
 -- AddHooks({ MESSAGE_CREATE = fn, READY = { fn1, fn2 } }) -> { MESSAGE_CREATE = id, ... }
 function Gateway:AddHooks(map)
-    if type(map) ~= "table" then error("AddHooks needs a table { EVENT = function | list }", 2) end
+    if type(map) ~= "table" then error("[DisFlip] AddHooks needs a table { EVENT = function | list }", 2) end
     local ids = {}
     for event, fn in pairs(map) do ids[event] = self:AddHook(event, fn) end
     return ids
@@ -2617,7 +2619,7 @@ local function matches(filter, d)
     if type(filter) == "function" then
         local ok, res = pcall(filter, d)
         if not ok then
-            warn("WaitFor filter error: " .. tostring(res))
+            warn("WaitFor filter raised an error: " .. tostring(res))
             return false
         end
         return res and true or false
@@ -2643,13 +2645,12 @@ function Gateway:WaitFor(event, filter, timeout, callback)
     local co
     if callback == nil then
         co = coroutine.running()
-        if not co then error("WaitFor needs a callback outside of a coroutine", 2) end
+        if not co then error("[DisFlip] WaitFor needs a callback outside of a coroutine", 2) end
         callback = function(...)
             local ok, err = coroutine.resume(co, ...)
             if not ok then
                 -- an error in the user's coroutine after the wait must not vanish
-                local msg = "[DisFlip] error in coroutine after WaitFor: " .. debug.traceback(co, tostring(err)) .. "\n"
-                if ErrorNoHalt then ErrorNoHalt(msg) else print(msg) end
+                reportError("[DisFlip] error in coroutine after WaitFor: " .. debug.traceback(co, tostring(err)) .. "\n")
             end
         end
     end
@@ -3009,15 +3010,15 @@ end
 --   con["MESSAGE_CREATE"] = function(data) end   and   con.callback.MESSAGE_CREATE = fn
 function disFlip.startGateway(token, ints, opts)
     if not hasGateway then
-        warn("gwsockets.dll not found, can't start the gateway")
+        warn("gwsockets not found, can't start the gateway")
         return nil
     end
     opts = opts or {}
     if ints ~= nil and type(ints) ~= "number" then
-        error("startGateway: intents must be a number (add up disFlip.intents.*), got " .. type(ints), 2)
+        error("[DisFlip] startGateway: intents must be a number (add up disFlip.intents.*), got " .. type(ints), 2)
     end
     if type(token) ~= "string" or bareToken(token):find("^%s*$") then
-        error("startGateway: a bot token (a non-empty string) is required, got " .. type(token), 2)
+        error("[DisFlip] startGateway: a bot token (a non-empty string) is required, got " .. type(token), 2)
     end
     gatewaySeq = gatewaySeq + 1
     local gw = setmetatable({
@@ -3056,7 +3057,7 @@ local objectTokens = setmetatable({}, { __mode = "k" }) -- object -> bot token (
 
 local function tokenOf(obj)
     local t = objectTokens[obj]
-    if not t then error("this object is not bound to a bot token", 3) end
+    if not t then error("[DisFlip] this object is not bound to a bot token", 3) end
     return t
 end
 
@@ -3227,7 +3228,7 @@ local function messageFilter(src, fn, opts)
 end
 
 function disFlip.eventHandlers(kind, src, fn, opts)
-    if type(fn) ~= "function" then error("handler for " .. tostring(kind) .. " needs a function", 3) end
+    if type(fn) ~= "function" then error("[DisFlip] handler for " .. tostring(kind) .. " needs a function", 3) end
     opts = opts or {}
     if kind == "message" then
         return { { event = "MESSAGE_CREATE", fn = messageFilter(src, fn, opts) } }
@@ -3251,7 +3252,7 @@ function disFlip.eventHandlers(kind, src, fn, opts)
         if opts.removals then list[2] = { event = "MESSAGE_REACTION_REMOVE", fn = handler(true) } end
         return list
     end
-    error("unknown event handler kind: " .. tostring(kind), 2)
+    error("[DisFlip] unknown event handler kind: " .. tostring(kind), 2)
 end
 
 local function addHandlers(gw, kind, fn, opts)
@@ -3311,14 +3312,14 @@ function disFlip.option(kind, name, description, opts)
     opts = opts or {}
     if type(kind) == "string" then
         local k = optionKinds[kind:lower()]
-        if not k then error("unknown option type: " .. kind, 2) end
+        if not k then error("[DisFlip] unknown option type: " .. kind, 2) end
         kind = k
     end
     name = tostring(name)
     if #name > 32 or name:find("[%u%s]") then
-        error("option name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
+        error("[DisFlip] option name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
     end
-    if name == "" then error("an option needs a name", 2) end
+    if name == "" then error("[DisFlip] an option needs a name", 2) end
     local o = {
         type = kind,
         name = name,
@@ -3326,35 +3327,35 @@ function disFlip.option(kind, name, description, opts)
     }
     if opts.required then o.required = true end
     if opts.choices then
-        if opts.autocomplete then error("option '" .. name .. "': choices and autocomplete cannot be combined", 2) end
+        if opts.autocomplete then error("[DisFlip] option '" .. name .. "': choices and autocomplete cannot be combined", 2) end
         if kind ~= OT.STRING and kind ~= OT.INTEGER and kind ~= OT.NUMBER then
-            error("option '" .. name .. "': only string, integer and number options can have choices", 2)
+            error("[DisFlip] option '" .. name .. "': only string, integer and number options can have choices", 2)
         end
-        if #opts.choices > 25 then error("option '" .. name .. "': at most 25 choices, got " .. #opts.choices, 2) end
+        if #opts.choices > 25 then error("[DisFlip] option '" .. name .. "': at most 25 choices, got " .. #opts.choices, 2) end
         o.choices = {}
         for i, c in ipairs(opts.choices) do
             local choice
             if type(c) == "table" then choice = copy(c) else choice = { name = tostring(c), value = c } end
             choice.name = clip(choice.name, 100)
             if kind == OT.STRING and type(choice.value) ~= "string" then
-                error("option '" .. name .. "': choice " .. i .. " needs a string value", 2)
+                error("[DisFlip] option '" .. name .. "': choice " .. i .. " needs a string value", 2)
             elseif kind ~= OT.STRING and type(choice.value) ~= "number" then
-                error("option '" .. name .. "': choice " .. i .. " needs a number value", 2)
+                error("[DisFlip] option '" .. name .. "': choice " .. i .. " needs a number value", 2)
             end
             if type(choice.value) == "string" and #choice.value > 100 then
-                error("option '" .. name .. "': choice " .. i .. " value is longer than 100 characters", 2)
+                error("[DisFlip] option '" .. name .. "': choice " .. i .. " value is longer than 100 characters", 2)
             end
             o.choices[i] = choice
         end
     end
     if opts.autocomplete and kind ~= OT.STRING and kind ~= OT.INTEGER and kind ~= OT.NUMBER then
-        error("option '" .. name .. "': only string, integer and number options can use autocomplete", 2)
+        error("[DisFlip] option '" .. name .. "': only string, integer and number options can use autocomplete", 2)
     end
     for _, k in ipairs({ "min_value", "max_value", "min_length", "max_length", "channel_types", "autocomplete", "options" }) do
         if opts[k] ~= nil then o[k] = opts[k] end
     end
     if o.options then
-        if #o.options > 25 then error("option '" .. name .. "': at most 25 sub options, got " .. #o.options, 2) end
+        if #o.options > 25 then error("[DisFlip] option '" .. name .. "': at most 25 sub options, got " .. #o.options, 2) end
         o.options = sortOptions(o.options)
     end
     return o
@@ -3366,11 +3367,11 @@ end
 function disFlip.slashCommand(name, description, options, extra)
     name = tostring(name)
     if #name > 32 or name:find("[%u%s]") then
-        error("command name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
+        error("[DisFlip] command name '" .. name .. "' must be lowercase, without spaces and at most 32 characters", 2)
     end
-    if name == "" then error("a command needs a name", 2) end
-    if description == nil or description == "" then error("slash commands need a description", 2) end
-    if options and #options > 25 then error("command '" .. name .. "': at most 25 options, got " .. #options, 2) end
+    if name == "" then error("[DisFlip] a command needs a name", 2) end
+    if description == nil or description == "" then error("[DisFlip] slash commands need a description", 2) end
+    if options and #options > 25 then error("[DisFlip] command '" .. name .. "': at most 25 options, got " .. #options, 2) end
     local cmd = copy(extra)
     cmd.type = 1
     cmd.name = name
@@ -3387,7 +3388,7 @@ end
 local function menuName(name, level)
     name = tostring(name)
     if name == "" or strlen(name) > 32 then
-        error("a context menu command name needs 1 to 32 characters, got '" .. name .. "'", level or 3)
+        error("[DisFlip] a context menu command name needs 1 to 32 characters, got '" .. name .. "'", level or 3)
     end
     return name
 end
@@ -3519,7 +3520,7 @@ end
 
 local function interactionIds(interaction)
     if type(interaction) ~= "table" or not interaction.id or not interaction.token then
-        error("expected an INTERACTION_CREATE payload with id and token", 3)
+        error("[DisFlip] expected an INTERACTION_CREATE payload with id and token", 3)
     end
     return tostring(interaction.id), tostring(interaction.token), tostring(interaction.application_id or "")
 end
@@ -3770,11 +3771,6 @@ local function afterAck(self, fn)
     end
 end
 
-local function ctxArgs(a, b)
-    if type(a) == "function" then return nil, a end
-    return a, b
-end
-
 -- Send the first answer; a later call becomes a followup. After Defer() the first
 -- Reply replaces the "thinking..." message. payload: string or message table.
 -- Whether a message is ephemeral is decided by the callback that acknowledged the
@@ -3783,7 +3779,7 @@ end
 -- is asked for, the public "thinking..." message is deleted and the answer is
 -- sent as an ephemeral followup instead.
 function Ctx:Reply(payload, ephemeral, callback)
-    ephemeral, callback = ctxArgs(ephemeral, callback)
+    ephemeral, callback = optional(ephemeral, callback)
     if not self.acked then
         ack(self)
         return disFlip.interactionReply(self.interaction, payload, ephemeral, ackDone(self, callback))
@@ -3807,7 +3803,7 @@ end
 
 -- Acknowledge, answer later with Reply / Edit / Followup
 function Ctx:Defer(ephemeral, callback)
-    ephemeral, callback = ctxArgs(ephemeral, callback)
+    ephemeral, callback = optional(ephemeral, callback)
     if self.acked then
         if callback then callback(false, { message = "interaction already acknowledged" }, 0) end
         return
@@ -3857,7 +3853,7 @@ end
 
 -- Extra message. Before the first response it is sent as the response itself.
 function Ctx:Followup(payload, ephemeral, callback)
-    ephemeral, callback = ctxArgs(ephemeral, callback)
+    ephemeral, callback = optional(ephemeral, callback)
     if not self.acked then return self:Reply(payload, ephemeral, callback) end
     local ctx = self
     afterAck(self, function() disFlip.interactionFollowup(ctx.interaction, payload, ephemeral, callback) end)
@@ -3937,7 +3933,7 @@ Router.__index = Router
 local function newTable() return { exact = {}, list = {} } end
 
 local function addHandler(tbl, key, fn)
-    if type(fn) ~= "function" then error("handler must be a function", 3) end
+    if type(fn) ~= "function" then error("[DisFlip] handler must be a function", 3) end
     if type(key) == "function" then
         tbl.list[#tbl.list + 1] = { match = key, fn = fn }
     elseif type(key) == "string" and key:sub(-1) == "*" then
@@ -4154,11 +4150,11 @@ local TIMESTAMP_STYLES = {
 function disFlip.timestampTag(ts, style)
     ts = tonumber(ts)
     if not ts or ts ~= ts or ts == math.huge or ts == -math.huge then
-        error("timestampTag: ts must be a unix time in seconds, got " .. tostring(ts), 2)
+        error("[DisFlip] timestampTag: ts must be a unix time in seconds, got " .. tostring(ts), 2)
     end
     style = TIMESTAMP_STYLES[style] or style or "f"
     if not tostring(style):find("^[tTdDfFRsS]$") then
-        error("timestampTag: unknown style '" .. tostring(style) .. "', use one of t T d D f F R", 2)
+        error("[DisFlip] timestampTag: unknown style '" .. tostring(style) .. "', use one of t T d D f F R", 2)
     end
     return "<t:" .. string.format("%.0f", ts) .. ":" .. style .. ">"
 end
