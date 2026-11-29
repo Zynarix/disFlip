@@ -564,3 +564,62 @@ test("listGuildMembers only blocks the first page", function()
     eq(mock.http.log[1].blocking, true)
     ok(not mock.http.log[2].blocking, "second page is not blocking")
 end)
+
+test("routes that share an X-RateLimit-Bucket hash share one queue", function()
+    local d = T.fresh()
+    -- two different routes, same Discord bucket (limit 1 per 3 s)
+    mock.http.handler = function() return { code = 200, body = {}, headers = limitHeaders("shared", 1, 0, 3) } end
+    d.request("T", { method = "PUT", path = "/channels/9/pins/1" })
+    d.request("T", { method = "DELETE", path = "/channels/9/pins/2" })
+    eq(mock.http.count(), 2, "the second route has its own bucket until its first answer names the hash")
+    d.request("T", { method = "PUT", path = "/channels/9/pins/3" })
+    d.request("T", { method = "DELETE", path = "/channels/9/pins/4" })
+    eq(mock.http.count(), 2, "now both routes wait on the one exhausted bucket")
+    eq(d.queueSize(), 2)
+    mock.advance(3.1)
+    eq(mock.http.count(), 3, "one request per window, whichever route it came from")
+    eq(d.queueSize(), 1)
+    mock.advance(3.1)
+    eq(mock.http.count(), 4)
+    eq(d.queueSize(), 0)
+end)
+
+test("the same hash in different channels does not share a bucket", function()
+    local d = T.fresh()
+    mock.http.handler = function() return { code = 200, body = {}, headers = limitHeaders("shared", 1, 0, 3) } end
+    d.request("T", { method = "PUT", path = "/channels/1/pins/1" })
+    d.request("T", { method = "PUT", path = "/channels/2/pins/1" })
+    eq(mock.http.count(), 2, "channel 2 is not held back by channel 1")
+    d.request("T", { method = "PUT", path = "/channels/2/pins/2" })
+    eq(d.queueSize(), 1, "only a second request in channel 2 waits")
+end)
+
+-- find a local of the library through the upvalues of a function (tests only)
+local function upvalue(fn, name)
+    local i = 1
+    while true do
+        local n, v = debug.getupvalue(fn, i)
+        if not n then return nil end
+        if n == name then return v end
+        i = i + 1
+    end
+end
+
+test("idle buckets are pruned once there are 500 of them, busy ones are kept", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    local buckets = upvalue(upvalue(d.request, "pruneBuckets"), "routeBuckets")
+    ok(buckets, "found the bucket table")
+    local function count() local n = 0 for _ in pairs(buckets) do n = n + 1 end return n end
+    -- a bucket that still has a request waiting must survive pruning
+    mock.http.handler = function() return { code = 200, body = {}, headers = limitHeaders("busy", 1, 0, 1000) } end
+    d.request("T", { method = "POST", path = "/channels/999999/messages", body = { content = "1" } })
+    d.request("T", { method = "POST", path = "/channels/999999/messages", body = { content = "2" } })
+    eq(d.queueSize(), 1)
+    mock.autoReply(200, {})
+    for i = 1, 1200 do d.request("T", { path = "/channels/" .. i, noGlobal = true }) end
+    ok(count() < 1200, "the table did not grow without bound: " .. count())
+    eq(d.queueSize(), 1, "the waiting request was not lost")
+    mock.advance(1001)
+    eq(d.queueSize(), 0)
+end)

@@ -668,3 +668,12 @@ test("registerCommands sorts nested options of hand written command tables", fun
     } } })
     eq(mock.http.last().json[1].options[1].options[1].name, "b")
 end)
+
+test("router.onUnhandled is called for an interaction nobody handles", function()
+    local d = setup()
+    local r = d.createRouter("T", { autoDefer = false })
+    local seen
+    r.onUnhandled = function(ctx) seen = ctx.name end
+    eq(r:handle(slash("nobody")), false)
+    eq(seen, "nobody")
+end)
