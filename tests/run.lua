@@ -95,6 +95,7 @@ local suites = {
     "test_interactions",
     "test_cache",
     "test_bot",
+    "test_compat",
 }
 
 for _, name in ipairs(suites) do
