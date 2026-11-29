@@ -100,10 +100,15 @@ disFlip.request(token, {
 
 * **Rate limits.** Requests are queued per route and per resource (channel / guild / webhook). The `X-RateLimit-*` headers are used to wait until a bucket resets *before* hitting it. On `429` the request waits `Retry-After` and is repeated (up to `disFlip.maxRetries`, default 5, then the 429 is reported). A global `429` pauses every request. Independently of 429s the queue keeps your bot below 45 requests per second.
 * Requests of one bucket are sent in order.
+* Buckets and the 45 requests per second limit are kept **per token**: two bots in one server do not slow each other down. Webhook routes (interaction followups and edits) are bucketed per webhook id **and** token, so the followups of one interaction never delay another one.
 * `disFlip.queueSize()` returns how many requests are waiting.
-* `blocking = true` is passed to `reqwest` only for requests that can be sent immediately (used internally by the legacy functions that return values).
+* `blocking = true` makes `reqwest` block the server thread until the answer is there. It is used internally by the legacy functions that return a value (`dsBot(token)`, `msgRead`, `getGuildMembers`). A blocking request skips the queue and our own 45/s limit and is sent at once. Only if Discord itself announced a limit (a `429` or an empty bucket) does it have to wait; it then completes asynchronously, see the notes at `msgRead` and `dsBot(token)`.
+* **Configuration.** `disFlip.apiBase` (default `https://discord.com/api/v10`, e.g. for a proxy or a test server) and `disFlip.userAgent` (default `DiscordBot (https://github.com/Zynarix/disFlip, 1.0)`, the format Discord requires for bots) are read for every request and for the Gateway handshake.
+* **Text encoding.** Request bodies are always valid UTF-8: invalid byte sequences (e.g. a player name cut in the middle of a character) are replaced by U+FFFD instead of making Discord answer `400`. `disFlip.sanitizeUtf8(s)` does the same for your own strings.
 
-### Legacy functions (unchanged)
+### Legacy functions
+
+The signatures are unchanged and old code keeps working, but a few behaviours differ from the very first version of the library: successful calls are quiet (no more `Message sent! HTTP 200` and response body printing, see `disFlip.debug`), failures go to your callback or are printed, `getGuildMembers` is paginated and no longer appends `#0`, `msgRead` is limited to 50 messages and `awaitMsg` returns its timer name. Details below.
 
 #### `disFlip.auth(token, callback)`
 
@@ -140,11 +145,13 @@ local messages = disFlip.msgRead(token, channelId, function(msgs) end)
 
 Up to 50 messages. Returns them and also passes them to `callback(messages)` (the old callback style, not `success, data`). For the new style use `disFlip.getMessages`.
 
+The request is sent at once and blocks until the answer is there, so the returned list is complete. Only if Discord asked the library to wait (HTTP `429`, empty bucket) the answer cannot arrive before the function returns: the returned table is then still empty and is **filled in place** (the very same table, and `callback` is called) when the answer arrives. Code that needs the messages in that case should use the callback.
+
 #### `disFlip.awaitMsg(token, channel, callback)`
 
 > ⚠ Legacy: it polls the REST API once per second. Prefer `bot:WaitFor("MESSAGE_CREATE", ...)`.
 
-Calls `callback(newMessages)` once when new messages appear and stops. It now asks only for messages *after* the newest one (`?after=`) and returns the timer name, so you can cancel it with `timer.Remove(name)`.
+Calls `callback(newMessages)` once when new messages appear and stops. It now asks only for messages *after* the newest one (`?after=`) and returns the timer name, so you can cancel it with `timer.Remove(name)`. A failing poll prints `Await messages error: HTTP <status>` (as `msgRead` always did); polling stops for good on `401`, `403` and `404` (bad token, missing access, unknown channel) and continues after transient errors.
 
 #### `disFlip.getGuildMembers(token, guild, callback)`
 
@@ -153,9 +160,9 @@ disFlip.getGuildMembers(token, guildId, function(members) end)
 -- members[userId] = { username = "alice", roles = { "Admin", "Member" } }
 ```
 
-Now **paginated**: it fetches members 1000 per page (`?limit=1000&after=<last id>`) until the list is complete, so guilds above 1000 members work. `username` is `name#1234` only for accounts that still have a discriminator, others are just `name` (the old `#0` suffix is gone). Needs the `GUILD_MEMBERS` privileged intent.
+Now **paginated**: it fetches members 1000 per page (`?limit=1000&after=<last id>`) until the list is complete, so guilds above 1000 members work. Only the first page request blocks the server thread; further pages and the role lookup are normal queued requests (a guild with 50,000 members would otherwise freeze the server for 50 sequential HTTP calls), so for big guilds the callback is called after the function has returned. `username` is `name#1234` only for accounts that still have a discriminator, others are just `name` (the old `#0` suffix is gone). Needs the `GUILD_MEMBERS` privileged intent.
 
-For the raw list: `disFlip.listGuildMembers(token, guild, { limit = 1000, after = id, single = false }, function(success, members, status) end)`.
+For the raw list: `disFlip.listGuildMembers(token, guild, { limit = 1000, after = id, single = false, blocking = false }, function(success, members, status) end)`.
 
 ### Messages
 
@@ -311,6 +318,10 @@ disFlip.registerCommands(token, nil, { cmd }, guildId, cb)      -- one guild (in
 
 `ephemeral = true` makes the message visible only to the user who triggered the interaction.
 
+Discord decides whether a response is ephemeral when the interaction is *acknowledged* and ignores flags on later edits. That is why `ctx:Reply(payload, true)` after a **public** defer (an explicit `ctx:Defer()` or the router's auto-defer) deletes the public "thinking..." message and sends the answer as an ephemeral followup; after `ctx:Defer(true)` it simply edits the (already ephemeral) message. Edits and followups of a context wait until the request that acknowledged the interaction has been answered, so they can no longer overtake it and fail with `404 Unknown Webhook`.
+
+**Options order.** Discord rejects a command whose required options come after optional ones. `disFlip.slashCommand`, `disFlip.option` (for `options = ...` of subcommands and groups) and `registerCommand(s)` sort required options first at **every** nesting level. Subcommands and groups keep their order.
+
 **Components.**
 
 ```lua
@@ -363,7 +374,9 @@ Text inputs and selects are wrapped in `Label` components automatically (the tex
 
 **Router.** `local r = disFlip.createRouter(token, { autoDefer = 2.5, errorReply = "..." })`, then `r:command("name" | "name sub" | "name group sub", fn)`, `r:component("custom_id" | "prefix*" | matcherFn, fn)`, `r:modal(...)`, `r:autocomplete(command, fn)`, and `r:attach(gateway)`.
 
-* If a handler has not answered after `autoDefer` seconds (default 2.5, `false` disables) the router acknowledges the interaction for it, so the 3 second window is never missed; your later `ctx:Reply` then edits that message.
+* If a handler has not answered after `autoDefer` seconds (default 2.5, `false` disables) the router acknowledges the interaction for it, so the 3 second window is never missed; your later `ctx:Reply` then edits that message (or, with `ephemeral = true`, replaces it with an ephemeral followup, see above).
+* `r:userCommand(name, fn)` and `r:messageCommand(name, fn)` register right-click command handlers; they are matched by the command type, so a slash, a user and a message command may share a name.
+* `r.onUnhandled = function(ctx) end` is called for an interaction without a handler.
 * If a handler throws before answering, the user gets `errorReply` as an ephemeral message and the error is logged.
 
 ### Gateway
@@ -384,11 +397,12 @@ What it does for you:
 * **ACK control**: if a heartbeat is not acknowledged the connection is considered dead (zombie), dropped and re-established.
 * **Resume** (op 6) with `session_id`, `resume_gateway_url` and the last `seq` after op 7 (reconnect), after op 9 with `d = true`, and after disconnects. Op 9 with `d = false` and close codes 4007/4009 start a fresh session (identify) after the 1-5 second pause Discord asks for.
 * **Reconnect with exponential backoff**: 1 s, 2 s, 4 s ... up to 60 s (plus up to 20 % jitter); the counter resets once the bot is connected again. Tunable: `disFlip.reconnectBase`, `disFlip.reconnectMax`, `disFlip.reconnectJitter`.
-* **Fatal close codes** (4004 bad token, 4010 / 4011 shard problems, 4012 API version, 4013 invalid intents, 4014 disallowed intents) do **not** retry: the reason is printed (4014: "enable the privileged intent in the Developer Portal") and the `GATEWAY_FATAL` event is fired.
+* **Fatal close codes** (4004 bad token, 4010 / 4011 shard problems, 4012 API version, 4013 invalid intents, 4014 disallowed intents) do **not** retry: the reason is printed (4014: "enable the privileged intent in the Developer Portal") and the `GATEWAY_FATAL` event is fired. See the note below for builds of `gwsockets` that do not report close codes.
 * No leaked timers: every connection has its own heartbeat timers, all removed when it ends; callbacks of an old socket are ignored.
-* A connection that never sends HELLO within 30 s is dropped and retried.
+* A connection that never sends HELLO within 30 s (`disFlip.helloTimeout`) is dropped and retried.
+* `opts.url` overrides the gateway URL, `opts.shard = { id, count }` is sent when identifying.
 
-> The `gwsockets` callback `onDisconnected` does not report a close code in the version documented upstream. In that case the library treats every disconnect as recoverable and relies on Discord's op 9 / the reconnect path, so a wrong token or intents problem shows up as repeated reconnects (with backoff and, with `disFlip.debug = true`, in the log) instead of a clean stop. If your build of `gwsockets` passes `(code, reason)`, the fatal codes above stop the retry loop.
+> The `gwsockets` callback `onDisconnected` does not report a close code in the version documented upstream, so the codes above cannot be read. Discord sends them right after `IDENTIFY`, therefore the library also counts connections that were closed **after IDENTIFY and before READY** (not counting Discord's own op 9 pauses). After `disFlip.maxIdentifyFailures` of them in a row (default 5) it gives up exactly like on a fatal code: it prints a message naming the likely causes (wrong token, invalid or not enabled privileged intents), fires `GATEWAY_FATAL` (`{ reason = ... }`, no `code`) and stops. Without this a wrong token would send a fresh IDENTIFY every minute and Discord resets tokens that exceed 1000 IDENTIFYs a day. The counter starts over after every successful READY. If your build of `gwsockets` passes `(code, reason)`, the fatal codes stop the loop at the first attempt.
 
 Pseudo events you can hook: `GATEWAY_DISCONNECT` (`{ code, reason, willReconnect }`) and `GATEWAY_FATAL`.
 
@@ -401,6 +415,7 @@ Pseudo events you can hook: `GATEWAY_DISCONNECT` (`{ code, reason, willReconnect
 | `gw:WaitFor(event, filter, timeout, callback)` | wait for one matching event: `filter` is `function(data) -> bool`, a table of fields that must be equal, or `nil`. `callback(data)` or `callback(nil, "timeout")`. Inside a coroutine leave the callback out and it returns `data` (or `nil, "timeout"`). Returns a handle with `:cancel()`. |
 | `gw:setPresence(status, activity, opts)` | op 3. `status`: `online idle dnd invisible`; `activity`: a string, `disFlip.activity(name, "PLAYING"/"WATCHING"/"LISTENING"/"COMPETING"/"STREAMING"/"CUSTOM")` or a list. Remembered for re-identify. |
 | `gw:requestGuildMembers(guild, { query, limit, user_ids, presences, timeout }, cb)` | op 8, `cb(success, members)` after the last chunk. Needs `GUILD_MEMBERS`. |
+| `gw:ClearHooks(event?)` | remove the hooks of one event, or all of them |
 | `gw:close()` | close for good, the bot goes offline, no reconnect |
 | `gw.user`, `gw.applicationId`, `gw.latency` | from READY / heartbeat ACK |
 
@@ -430,6 +445,7 @@ gw.cache:guildCount()
 * Only members that Discord sends are cached (`GUILD_CREATE` members depend on your intents and guild size; use `requestGuildMembers` for the rest).
 * Hooks for `*_CREATE` / `*_UPDATE` see the cache *already updated*; hooks for `*_DELETE` / `*_REMOVE` still see the old object and it is dropped afterwards.
 * A guild that goes unavailable keeps its data (`guild.unavailable = true`).
+* **READY clears the cache.** Every READY starts a new session (first connect, or identifying again after an invalid session / close code 4007, 4009); guilds the bot left, and channels, roles and members deleted in the meantime, would otherwise stay in the cache forever because Discord does not send delete events for them. The cache is refilled by the `GUILD_CREATE` events that follow. A resume (`RESUMED`) keeps the cache. `gw.cache:clear()` empties it by hand and `disFlip.createCache()` builds a standalone cache (`cache:handle(eventName, data)`).
 
 #### Intents
 
@@ -463,7 +479,7 @@ local bot = dsBot(token)            -- any number of guilds
 local bot = dsBot(token, guildId)   -- with a default guild
 ```
 
-An invalid token raises an error. `bot.user` / `bot.id` hold the bot's own user.
+An invalid token (Discord answers 401) raises an error. `bot.user` / `bot.id` hold the bot's own user. If Discord has just told the library to wait (a global `429`) the answer is not there yet when `dsBot(token)` returns: the bot is created anyway and `bot.user` / `bot.id` are filled in a moment later (the error is only raised for a token that was really rejected, not for a delayed answer). `bot:Auth()` returns `true` / `false`, or `nil` while the answer is pending; `bot:Auth(function(ok) end)` gives the final result.
 
 **Several guilds.** Methods that need a guild (`createChannel`, `Kick`, `Ban`, `AddRole`, `GetMember`, `GetGuildMembers`, ...) use the default guild. Without one they raise a clear error. Use a view for another guild:
 
@@ -477,18 +493,20 @@ The view shares token, gateway, handlers and cache with the bot. With the cache 
 
 | Method | |
 | --- | --- |
-| `bot:Auth()` | Authenticate, returns `true`/`false` |
+| `bot:Auth(cb?)` | Authenticate, returns `true`/`false` (`nil` while the answer is delayed) |
 | `bot:SendMsg(channel, msg, embed, cb?)` | Send a message |
 | `bot:FormatEmbed(title, desc, color, footer)` | Create an embed |
 | `bot:createChannel(name, category, access, cb?)` | Text channel in the default guild |
 | `bot:deleteChannel(channel, cb?)` | |
-| `bot:ReadMessages(channel, callback)` | |
+| `bot:ReadMessages(channel, callback)` | Returns the list, see `disFlip.msgRead` |
 | `bot:AwaitMessage(channel, callback)` | Legacy polling, prefer `WaitFor` |
 | `bot:GetGuildMembers(callback)` | Roles by name, paginated |
 | `bot:initWss(intents, opts?)` | Start the gateway (`opts`: `cache`, `presence`, `syncCommands`) |
 | `bot:AddHook(eventName, callback)` | Register an event hook |
 
-`AddHook` may now be called **before** `initWss` and several times for the same event; it returns an id for `bot:RemoveHook(event, id)`. `bot:AddHook(event, id, fn)` replaces the hook with that id.
+`AddHook` may now be called **before** `initWss` and several times for the same event; it returns an id for `bot:RemoveHook(event, id)` (ids of removed hooks are never reused). `bot:AddHook(event, id, fn)` replaces the hook with that id.
+
+The bot remembers every hook given to `bot:AddHook` / `bot:RemoveHook`. Calling `bot:initWss` again closes the old gateway and registers all of them on the new one, also those added after the first `initWss`. Hooks added directly on a gateway object (`bot.con:AddHook`) belong to that connection only and are not carried over.
 
 ### New methods
 
@@ -538,9 +556,9 @@ end)
 
 | Method | |
 | --- | --- |
-| `bot:SlashCommand(name, description, options, handler, extra?)` | Define a command and its handler (`options` may be left out) |
+| `bot:SlashCommand(name, description, options, handler, extra?)` | Define a command and its handler. `options` may be left out: `bot:SlashCommand(name, description, handler, extra?)` |
 | `bot:Command(path, handler)` | Handler for `"name sub"` / `"name group sub"` |
-| `bot:UserCommand(name, handler)`, `bot:MessageCommand(name, handler)` | Right-click commands |
+| `bot:UserCommand(name, handler, extra?)`, `bot:MessageCommand(name, handler, extra?)` | Right-click commands. A slash, a user and a message command may share one name (definitions and handlers are kept per type). |
 | `bot:OnComponent(customId, handler)`, `bot:OnModal(...)`, `bot:OnAutocomplete(command, handler)` | custom_id: exact, `"prefix*"` or `function(id) -> bool` |
 | `bot:SyncCommands(guild?, cb?)` | Send all defined commands to Discord (replaces the existing list of that scope) |
 | `bot:GetCommands(guild?, cb)`, `bot:DeleteCommand(id, guild?, cb)` | |
@@ -558,7 +576,7 @@ The repository has a test stand that runs outside the game. `tests/mock.lua` fak
 luajit tests/run.lua
 ```
 
-It exits with code 0 only if every check passes. The tests live in `tests/`, outside `lua/autorun`, so Garry's Mod never loads them.
+It exits with code 0 only if every check passes and every suite file listed in `tests/run.lua` exists (a missing or misnamed suite is reported as a failure). The tests live in `tests/`, outside `lua/autorun`, so Garry's Mod never loads them.
 
 The mock replaces the network and the game, so passing tests prove the library's logic, not that it talks to a live Discord or runs inside a real server.
 
