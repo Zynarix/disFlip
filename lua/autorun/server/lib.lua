@@ -100,6 +100,12 @@ local function warnOnce(key, ...)
     print("[DisFlip] " .. table.concat(parts, " "))
 end
 
+-- Note about a deprecated function, once per process (disFlip.deprecationWarnings = false hides it).
+local function deprecated(name, ...)
+    if disFlip.deprecationWarnings == false then return end
+    warnOnce("deprecated:" .. name, ...)
+end
+
 -- Cut a string to at most `max` characters (not bytes: a UTF-8 sequence is never cut in half).
 local function clip(s, max)
     s = tostring(s)
@@ -1029,6 +1035,10 @@ end
 -- Calls callback(newMessages) once and stops. Returns the timer name, pass it
 -- to timer.Remove to cancel.
 function disFlip.awaitMsg(token, chan, callback)
+    deprecated("awaitMsg", "disFlip.awaitMsg is deprecated: it polls the REST API once a second. " ..
+        "Use the gateway instead: gateway:WaitFor(\"MESSAGE_CREATE\", { channel_id = ... }, timeout, callback) " ..
+        "(bot:WaitFor). Set disFlip.deprecationWarnings = false to hide this note.")
+    if type(callback) ~= "function" then error("awaitMsg: the callback must be a function", 2) end
     local newest
     local busy = false
     local name = "disFlipMsgAwait" .. tostring(chan) .. tostring(math.Round(CurTime(), 0)) .. "_" .. tostring(math.random(1, 1e9))
@@ -1062,9 +1072,22 @@ function disFlip.awaitMsg(token, chan, callback)
     end
 
     poll()
-    timer.Create(name, 1, 0, poll)
+    -- a poll that never finds anything must not run (and use requests) forever
+    local polls, maxPolls = 0, disFlip.awaitMaxPolls
+    timer.Create(name, 1, 0, function()
+        polls = polls + 1
+        if maxPolls and polls > maxPolls then
+            timer.Remove(name)
+            warn("awaitMsg for channel " .. tostring(chan) .. " gave up after " .. maxPolls .. " polls")
+            return
+        end
+        poll()
+    end)
     return name
 end
+
+-- awaitMsg stops by itself after this many one second polls (nil = never)
+disFlip.awaitMaxPolls = 3600
 
 ----------------------------------------------------------------------
 -- Guild members (legacy shape) with ?after= pagination
@@ -2193,8 +2216,52 @@ local GUILD_COLLECTIONS = {
     stage_instances = true, guild_scheduled_events = true, emojis = true, stickers = true, soundboard_sounds = true
 }
 
-function disFlip.createCache()
-    return setmetatable({ guilds = {}, channelGuild = {}, unavailable = {} }, Cache)
+-- Upper bounds so a huge guild cannot eat the server's memory. When a limit is hit the
+-- oldest-looking (arbitrary) entries are dropped: the cache is a convenience, never the
+-- source of truth. Set a limit to nil for "unlimited". Per guild: members, channels.
+-- cache.cacheMembers = false stores no members at all (roles/channels/guilds stay).
+disFlip.cacheLimits = { members = 25000, channels = 5000, guilds = 5000 }
+
+function disFlip.createCache(opts)
+    opts = opts or {}
+    local c = setmetatable({ guilds = {}, channelGuild = {}, unavailable = {}, counts = {} }, Cache)
+    c.cacheMembers = opts.members ~= false
+    c.limits = {}
+    for k, v in pairs(disFlip.cacheLimits) do c.limits[k] = v end
+    for k, v in pairs(opts.limits or {}) do c.limits[k] = v end
+    return c
+end
+
+-- number of entries of a guild collection, counted on the side (no pairs() on every insert)
+local function bump(self, gid, kind, delta)
+    local c = self.counts[gid]
+    if not c then c = { members = 0, channels = 0 }; self.counts[gid] = c end
+    c[kind] = c[kind] + delta
+end
+
+-- store t[key] = value, evicting an arbitrary other entry when over the limit
+local function put(self, gid, kind, t, key, value, limit)
+    if t[key] == nil then
+        bump(self, gid, kind, 1)
+        local c = self.counts[gid]
+        if limit and c[kind] > limit then
+            local victim = next(t)
+            if victim == key then victim = next(t, victim) end
+            if victim ~= nil then
+                t[victim] = nil
+                bump(self, gid, kind, -1)
+                if kind == "channels" then self.channelGuild[victim] = nil end
+            end
+        end
+    end
+    t[key] = value
+end
+
+local function drop(self, gid, kind, t, key)
+    if t[key] ~= nil then
+        t[key] = nil
+        bump(self, gid, kind, -1)
+    end
 end
 
 local function guildEntry(self, gid)
@@ -2209,13 +2276,14 @@ end
 local function storeChannel(self, gid, ch)
     if not (gid and ch and ch.id) then return end
     ch.guild_id = ch.guild_id or gid
-    guildEntry(self, gid).channels[ch.id] = ch
+    put(self, gid, "channels", guildEntry(self, gid).channels, ch.id, ch, self.limits.channels)
     self.channelGuild[ch.id] = gid
 end
 
 local function storeMember(self, gid, m)
+    if not self.cacheMembers then return end
     if not (gid and m and m.user and m.user.id) then return end
-    guildEntry(self, gid).members[m.user.id] = m
+    put(self, gid, "members", guildEntry(self, gid).members, m.user.id, m, self.limits.members)
 end
 
 function Cache:handle(name, d)
@@ -2236,6 +2304,12 @@ function Cache:handle(name, d)
         for k, v in pairs(d) do
             if not GUILD_COLLECTIONS[k] then entry[k] = v end
         end
+        if not self.guilds[gid] and self.limits.guilds and self:guildCount() >= self.limits.guilds then
+            -- too many guilds: forget an arbitrary one instead of growing forever
+            local victim = next(self.guilds)
+            if victim ~= nil then self:_forgetGuild(victim) end
+        end
+        self.counts[gid] = nil
         self.guilds[gid] = entry
         self.unavailable[gid] = nil
         for _, ch in ipairs(d.channels or {}) do storeChannel(self, gid, ch) end
@@ -2255,8 +2329,7 @@ function Cache:handle(name, d)
             if entry then entry.unavailable = true end
             self.unavailable[d.id] = true
         elseif entry then
-            for cid in pairs(entry.channels) do self.channelGuild[cid] = nil end
-            self.guilds[d.id] = nil
+            self:_forgetGuild(d.id)
             self.unavailable[d.id] = nil
         end
     elseif name == "CHANNEL_CREATE" or name == "CHANNEL_UPDATE" or name == "THREAD_CREATE" or name == "THREAD_UPDATE" then
@@ -2266,7 +2339,7 @@ function Cache:handle(name, d)
     elseif name == "CHANNEL_DELETE" or name == "THREAD_DELETE" then
         local gid = d.guild_id or self.channelGuild[d.id]
         local entry = gid and self.guilds[gid]
-        if entry then entry.channels[d.id] = nil end
+        if entry then drop(self, gid, "channels", entry.channels, d.id) end
         self.channelGuild[d.id] = nil
     elseif name == "GUILD_ROLE_CREATE" or name == "GUILD_ROLE_UPDATE" then
         if d.guild_id and d.role then guildEntry(self, d.guild_id).roles[d.role.id] = d.role end
@@ -2282,16 +2355,27 @@ function Cache:handle(name, d)
             local m = entry.members[uid]
             if m then
                 for k, v in pairs(d) do m[k] = v end
-            else
-                entry.members[uid] = d
+            elseif self.cacheMembers then
+                put(self, d.guild_id, "members", entry.members, uid, d, self.limits.members)
             end
         end
     elseif name == "GUILD_MEMBER_REMOVE" then
         local entry = self.guilds[d.guild_id]
-        if entry and d.user then entry.members[d.user.id] = nil end
+        if entry and d.user then drop(self, d.guild_id, "members", entry.members, d.user.id) end
     elseif name == "GUILD_MEMBERS_CHUNK" then
         for _, m in ipairs(d.members or {}) do storeMember(self, d.guild_id, m) end
     end
+end
+
+function Cache:_forgetGuild(gid)
+    local entry = self.guilds[gid]
+    if entry then
+        for cid in pairs(entry.channels) do
+            if self.channelGuild[cid] == gid then self.channelGuild[cid] = nil end
+        end
+    end
+    self.guilds[gid] = nil
+    self.counts[gid] = nil
 end
 
 function Cache:getGuild(gid) return self.guilds[tostring(gid)] end
@@ -2320,7 +2404,7 @@ function Cache:guildCount()
 end
 
 function Cache:clear()
-    self.guilds, self.channelGuild, self.unavailable = {}, {}, {}
+    self.guilds, self.channelGuild, self.unavailable, self.counts = {}, {}, {}, {}
 end
 
 ----------------------------------------------------------------------
@@ -2365,60 +2449,128 @@ function Gateway:_fire(name, d)
     if list then
         local snapshot = {}
         for i, h in ipairs(list) do snapshot[i] = h end
-        for _, h in ipairs(snapshot) do safeCall(h.fn, d, name) end
+        for _, h in ipairs(snapshot) do safeCallNamed("hook " .. name .. " (" .. tostring(h.id) .. ")", h.fn, d, name) end
     end
     -- legacy styles: con.callback[name] = fn and con[name] = fn
     local legacy = self.callback[name]
-    if type(legacy) == "function" then safeCall(legacy, d, name) end
+    if type(legacy) == "function" then safeCallNamed("hook " .. name, legacy, d, name) end
     local direct = rawget(self, name)
-    if type(direct) == "function" then safeCall(direct, d, name) end
+    if type(direct) == "function" then safeCallNamed("hook " .. name, direct, d, name) end
     local all = self.hooks["*"]
     if all and name ~= "*" then
         local snapshot = {}
         for i, h in ipairs(all) do snapshot[i] = h end
-        for _, h in ipairs(snapshot) do safeCall(h.fn, d, name) end
+        for _, h in ipairs(snapshot) do safeCallNamed("hook * (" .. tostring(h.id) .. ")", h.fn, d, name) end
     end
 end
+
+-- Events Discord sends plus the ones the library adds (GATEWAY_DISCONNECT, GATEWAY_FATAL).
+-- Only used to warn about typos in hook names; an unlisted event still works.
+local KNOWN_EVENTS = {}
+for name in ([[READY RESUMED RECONNECT APPLICATION_COMMAND_PERMISSIONS_UPDATE AUTO_MODERATION_RULE_CREATE
+AUTO_MODERATION_RULE_UPDATE AUTO_MODERATION_RULE_DELETE AUTO_MODERATION_ACTION_EXECUTION CHANNEL_CREATE
+CHANNEL_UPDATE CHANNEL_DELETE CHANNEL_PINS_UPDATE THREAD_CREATE THREAD_UPDATE THREAD_DELETE THREAD_LIST_SYNC
+THREAD_MEMBER_UPDATE THREAD_MEMBERS_UPDATE ENTITLEMENT_CREATE ENTITLEMENT_UPDATE ENTITLEMENT_DELETE GUILD_CREATE
+GUILD_UPDATE GUILD_DELETE GUILD_AUDIT_LOG_ENTRY_CREATE GUILD_BAN_ADD GUILD_BAN_REMOVE GUILD_EMOJIS_UPDATE
+GUILD_STICKERS_UPDATE GUILD_INTEGRATIONS_UPDATE GUILD_MEMBER_ADD GUILD_MEMBER_REMOVE GUILD_MEMBER_UPDATE
+GUILD_MEMBERS_CHUNK GUILD_ROLE_CREATE GUILD_ROLE_UPDATE GUILD_ROLE_DELETE GUILD_SCHEDULED_EVENT_CREATE
+GUILD_SCHEDULED_EVENT_UPDATE GUILD_SCHEDULED_EVENT_DELETE GUILD_SCHEDULED_EVENT_USER_ADD
+GUILD_SCHEDULED_EVENT_USER_REMOVE GUILD_SOUNDBOARD_SOUND_CREATE GUILD_SOUNDBOARD_SOUND_UPDATE
+GUILD_SOUNDBOARD_SOUND_DELETE GUILD_SOUNDBOARD_SOUNDS_UPDATE INTEGRATION_CREATE INTEGRATION_UPDATE
+INTEGRATION_DELETE INTERACTION_CREATE INVITE_CREATE INVITE_DELETE MESSAGE_CREATE MESSAGE_UPDATE MESSAGE_DELETE
+MESSAGE_DELETE_BULK MESSAGE_REACTION_ADD MESSAGE_REACTION_REMOVE MESSAGE_REACTION_REMOVE_ALL
+MESSAGE_REACTION_REMOVE_EMOJI MESSAGE_POLL_VOTE_ADD MESSAGE_POLL_VOTE_REMOVE PRESENCE_UPDATE
+STAGE_INSTANCE_CREATE STAGE_INSTANCE_UPDATE STAGE_INSTANCE_DELETE SUBSCRIPTION_CREATE SUBSCRIPTION_UPDATE
+SUBSCRIPTION_DELETE TYPING_START USER_UPDATE VOICE_CHANNEL_EFFECT_SEND VOICE_STATE_UPDATE VOICE_SERVER_UPDATE
+WEBHOOKS_UPDATE GATEWAY_DISCONNECT GATEWAY_FATAL]]):gmatch("%S+") do
+    KNOWN_EVENTS[name] = true
+end
+disFlip.knownEvents = KNOWN_EVENTS
+
+-- "message_create" -> "MESSAGE_CREATE"; "*" stays. Errors for anything that is not a name.
+local function eventName(name, level)
+    if type(name) ~= "string" or name == "" then
+        error("an event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), level or 3)
+    end
+    if name == "*" then return name end
+    name = name:upper()
+    if not KNOWN_EVENTS[name] then
+        warnOnce("event:" .. name, "unknown gateway event name '" .. name .. "', check for a typo (hooks for it are still registered)")
+    end
+    return name
+end
+disFlip.normalizeEventName = eventName
 
 -- AddHook(event, fn) -> id      or      AddHook(event, id, fn) -> id
 -- Several hooks per event are allowed, they run in the order they were added.
 -- An existing hook with the same id is replaced. Event "*" receives everything.
+-- Shortcuts:
+--   AddHook({ "GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE" }, fn)   one handler for several events
+--   AddHook("MESSAGE_CREATE", { fn1, fn2, fn3 })                  a list of handlers
+-- With a list the returned id belongs to the whole group: RemoveHook(event, id) removes
+-- every handler of the group. Event names are case-insensitive.
 function Gateway:AddHook(event, a, b)
     local hid, fn
-    if type(a) == "function" then
+    if type(a) == "function" or (type(a) == "table" and b == nil) then
         hid, fn = nil, a
     else
         hid, fn = a, b
     end
-    if type(fn) ~= "function" then error("AddHook needs a function", 2) end
+    if type(fn) ~= "function" and type(fn) ~= "table" then error("AddHook needs a function (or a list of functions)", 2) end
     if hid == nil then
         -- anonymous hook: a nil id must never match (and replace) another hook
         hookSeq = hookSeq + 1
         hid = "hook" .. hookSeq
     end
+    if type(event) == "table" then
+        for _, ev in ipairs(event) do self:AddHook(ev, hid, fn) end
+        return hid
+    end
+    event = eventName(event, 2)
+    local fns, group = fn, nil
+    if type(fn) == "function" then fns = { fn } else group = hid end
+    if #fns == 0 then error("AddHook got an empty list of functions", 2) end
     local list = self.hooks[event]
     if not list then
         list = {}
         self.hooks[event] = list
     end
-    for _, h in ipairs(list) do
-        if h.id == hid then
-            h.fn = fn
-            return hid
+    for i, f in ipairs(fns) do
+        if type(f) ~= "function" then error("AddHook: item " .. i .. " of the handler list is not a function", 2) end
+        local id_ = group and (hid .. "#" .. i) or hid
+        local found = false
+        for _, h in ipairs(list) do
+            if h.id == id_ then h.fn, h.group, found = f, group, true end
         end
+        if not found then list[#list + 1] = { id = id_, fn = f, group = group } end
     end
-    list[#list + 1] = { id = hid, fn = fn }
     return hid
 end
 Gateway.on = Gateway.AddHook
 
--- RemoveHook(event, idOrFunction) -> true if something was removed
+-- AddHooks({ MESSAGE_CREATE = fn, READY = { fn1, fn2 } }) -> { MESSAGE_CREATE = id, ... }
+function Gateway:AddHooks(map)
+    if type(map) ~= "table" then error("AddHooks needs a table { EVENT = function | list }", 2) end
+    local ids = {}
+    for event, fn in pairs(map) do ids[event] = self:AddHook(event, fn) end
+    return ids
+end
+
+-- RemoveHook(event, idOrFunction) -> true if something was removed.
+-- The id of a group (AddHook with a list) removes the whole group.
 function Gateway:RemoveHook(event, idOrFn)
+    if type(event) == "table" then
+        local any = false
+        for _, ev in ipairs(event) do if self:RemoveHook(ev, idOrFn) then any = true end end
+        return any
+    end
+    if type(event) == "string" and event ~= "*" then event = event:upper() end
     local list = self.hooks[event]
     if not list then return false end
     local removed = false
     for i = #list, 1, -1 do
-        if list[i].id == idOrFn or list[i].fn == idOrFn then
+        local h = list[i]
+        if h.id == idOrFn or h.fn == idOrFn or (h.group ~= nil and h.group == idOrFn) then
             table.remove(list, i)
             removed = true
         end
@@ -2472,12 +2624,20 @@ function Gateway:WaitFor(event, filter, timeout, callback)
             end
         end
     end
+    if self.stopped then
+        -- a closed gateway never fires again: answer right away instead of leaking a timer
+        if co then return nil, "closed" end
+        safeCall(callback, nil, "closed")
+        return { cancel = function() end }
+    end
+    event = disFlip.normalizeEventName(event, 2)
     waitSeq = waitSeq + 1
     local hid, tname, done = "__wait" .. waitSeq, "DisFlipWait_" .. waitSeq, false
     local self_ = self
     local function finish(data, err)
         if done then return end
         done = true
+        self_.waits[hid] = nil
         self_:RemoveHook(event, hid)
         timer.Remove(tname)
         safeCall(callback, data, err)
@@ -2486,10 +2646,12 @@ function Gateway:WaitFor(event, filter, timeout, callback)
         if matches(filter, d) then finish(d) end
     end)
     timer.Create(tname, timeout, 1, function() finish(nil, "timeout") end)
+    self.waits[hid] = { event = event, callback = callback, cancelTimer = function() timer.Remove(tname) end }
     local handle = {}
     function handle.cancel()
         if done then return end
         done = true
+        self_.waits[hid] = nil
         self_:RemoveHook(event, hid)
         timer.Remove(tname)
     end
@@ -2720,18 +2882,40 @@ function Gateway:connect()
     if ws.open then ws:open() else ws:connect() end
 end
 
--- Stop for good: closes the connection (the bot goes offline), no reconnect
+-- Fail every pending requestGuildMembers and cancel every WaitFor of this gateway.
+function Gateway:_cancelPending(reason)
+    for nonce, p in pairs(self.pendingMembers) do
+        self.pendingMembers[nonce] = nil
+        timer.Remove("DisFlipRGM_" .. nonce)
+        safeCall(p.cb, false, p.members, reason)
+    end
+    for hid, w in pairs(self.waits) do
+        self.waits[hid] = nil
+        w.cancelTimer()
+        self:RemoveHook(w.event, hid)
+        safeCall(w.callback, nil, reason)
+    end
+end
+
+-- Stop for good: closes the connection (the bot goes offline), no reconnect.
+-- Every timer of the gateway is removed, pending WaitFor / requestGuildMembers
+-- callbacks are called with (nil|false, "closed"). Safe to call twice.
 function Gateway:close()
     local ws = self.ws
+    local already = self.stopped and not ws
     self.stopped = true
     self:_stopTimers()
     timer.Remove(timerName(self, "Reconnect"))
+    self:_cancelPending("closed")
+    if already then return end
     self.ready = false
     self.ws = nil
     self.gen = self.gen + 1
     if ws then pcall(ws.close, ws) end
     self:_fire("GATEWAY_DISCONNECT", { reason = "closed", willReconnect = false })
 end
+
+Gateway.Shutdown = Gateway.close
 
 -- Presence (op 3). status: online | idle | dnd | invisible | offline.
 -- activities: a string (Playing <text>), an activity table, a list of them, or nil.
@@ -2811,12 +2995,16 @@ function disFlip.startGateway(token, ints, opts)
         callback = {},
         hooks = {},
         pendingMembers = {},
+        waits = {},
         attempts = 0,
         gen = 0,
         shard = opts.shard,
         presence = opts.presence
     }, Gateway)
-    if opts.cache then gw.cache = disFlip.createCache() end
+    if opts.cache then
+        -- opts.cache = true, or { members = false, limits = { members = 1000 } }
+        gw.cache = disFlip.createCache(type(opts.cache) == "table" and opts.cache or nil)
+    end
     gw:connect()
     return gw
 end
