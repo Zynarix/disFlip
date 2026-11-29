@@ -397,3 +397,170 @@ test("snowflake helpers", function()
     local sf = d.timestampToSnowflake(1462015105.796)
     near(d.snowflakeToTimestamp(sf), 1462015105.796, 0.002)
 end)
+
+----------------------------------------------------------------------
+-- review fixes: user agent, apiBase, webhook buckets, per-token limits, blocking
+----------------------------------------------------------------------
+
+test("User-Agent follows Discord's DiscordBot ($url, $version) format", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    d.request("T", { path = "/users/@me" })
+    local ua = mock.http.last().h["user-agent"]
+    ok(ua:match("^DiscordBot %(https?://[^,%s]+, [%d%.]+%)$"), "bad User-Agent: " .. ua)
+end)
+
+test("assigning disFlip.apiBase and disFlip.userAgent changes the requests", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    d.apiBase = "http://localhost:1/api"
+    d.userAgent = "DiscordBot (http://example.test, 9)"
+    d.request("T", { path = "/x" })
+    eq(mock.http.last().url, "http://localhost:1/api/x")
+    eq(mock.http.last().h["user-agent"], "DiscordBot (http://example.test, 9)")
+end)
+
+test("webhook routes are bucketed per webhook id and token", function()
+    local d = T.fresh()
+    -- a 429 on the followups of interaction A must not hold back interaction B
+    mock.http.handler = function(req)
+        if req.url:find("/webhooks/APP/TOKA", 1, true) then
+            return { code = 429, body = { retry_after = 5 }, headers = { ["Retry-After"] = "5" } }
+        end
+        return { code = 200, body = {} }
+    end
+    d.request(nil, { method = "POST", path = "/webhooks/APP/TOKA", noAuth = true, noGlobal = true, body = { content = "a" } })
+    local b
+    d.request(nil, { method = "POST", path = "/webhooks/APP/TOKB", noAuth = true, noGlobal = true, body = { content = "b" } }, function() b = true end)
+    ok(b, "followup of another interaction is not delayed")
+    -- same webhook + token still shares one bucket
+    d.request(nil, { method = "POST", path = "/webhooks/APP/TOKA", noAuth = true, noGlobal = true, body = { content = "a2" } })
+    eq(d.queueSize(), 2, "both TOKA requests wait for the 429")
+end)
+
+test("a global 429 of one token does not block another token", function()
+    local d = T.fresh()
+    mock.http.handler = function(req)
+        if req.h["authorization"] == "Bot A" and not req.retried then
+            req.retried = true
+            return { code = 429, body = { retry_after = 4, global = true }, headers = { ["Retry-After"] = "4", ["X-RateLimit-Global"] = "true" } }
+        end
+        return { code = 200, body = {} }
+    end
+    d.request("A", { path = "/channels/1/messages" })
+    local got
+    d.request("B", { path = "/channels/1/messages" }, function() got = true end)
+    ok(got, "bot B is not held back by bot A's global limit")
+    local gotA
+    d.request("A", { path = "/channels/2/messages" }, function() gotA = true end)
+    eq(gotA, nil, "bot A still waits")
+end)
+
+test("the 45 requests per second limit is per token", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    for i = 1, 45 do d.request("A", { path = "/channels/" .. i }) end
+    local got
+    d.request("B", { path = "/channels/1000" }, function() got = true end)
+    ok(got, "bot B has its own budget")
+    d.request("A", { path = "/channels/2000" })
+    eq(d.queueSize(), 1, "bot A is over its budget")
+end)
+
+test("blocking requests are not queued behind our own limits", function()
+    local d = T.fresh()
+    mock.autoReply(200, { id = "BOT", username = "bot" })
+    for i = 1, 45 do d.request("T", { path = "/channels/" .. i }) end
+    local res
+    d.auth("T", function(s, data) res = { s, data.id } end)
+    eq(res, { true, "BOT" }, "auth answered synchronously")
+    eq(mock.http.last().blocking, true)
+end)
+
+test("dsBot(token) works right after a burst of requests", function()
+    local d = T.fresh()
+    mock.autoReply(200, { id = "BOT", username = "bot" })
+    for i = 1, 45 do d.request("T", { path = "/channels/" .. i }) end
+    local bot = dsBot("T", "G")
+    eq(bot.id, "BOT")
+end)
+
+test("dsBot(token) does not raise while the auth answer is merely delayed", function()
+    local d = T.fresh()
+    local n = 0
+    mock.http.handler = function()
+        n = n + 1
+        if n == 1 then
+            return { code = 429, body = { retry_after = 2, global = true }, headers = { ["Retry-After"] = "2", ["X-RateLimit-Global"] = "true" } }
+        end
+        return { code = 200, body = { id = "BOT", username = "bot" } }
+    end
+    local bot = dsBot("T", "G")
+    eq(bot.id, nil)
+    mock.advance(3)
+    eq(bot.id, "BOT", "identity arrives after the retry")
+end)
+
+test("dsBot still raises when Discord rejects the token (also after a delay)", function()
+    local d = T.fresh()
+    mock.autoReply(401, { message = "401: Unauthorized" })
+    T.throws(function() dsBot("BAD", "G") end, "can't auth")
+end)
+
+test("msgRead after a 429 fills the returned list when the answer arrives", function()
+    local d = T.fresh()
+    local n = 0
+    mock.http.handler = function()
+        n = n + 1
+        if n == 1 then
+            return { code = 429, body = { retry_after = 1 }, headers = { ["Retry-After"] = "1", ["X-RateLimit-Global"] = "true" } }
+        end
+        return { code = 200, body = { { id = "1" }, { id = "2" } } }
+    end
+    local cb
+    local ret = d.msgRead("T", "42", function(m) cb = m end)
+    eq(#ret, 0)
+    mock.advance(2)
+    eq(#ret, 2, "the very table that was returned is filled in")
+    eq(cb, ret)
+end)
+
+test("awaitMsg reports a failing poll and stops on hopeless errors", function()
+    local d = T.fresh()
+    mock.autoReply(403, { message = "Missing Access", code = 50001 })
+    local name = d.awaitMsg("T", "42", function() end)
+    mock.advance(1.1)
+    local found = false
+    for _, line in ipairs(mock.printed) do if line:find("Await messages error: HTTP 403", 1, true) then found = true end end
+    ok(found, "the error is printed")
+    ok(not mock.timers[name], "polling stops on 403")
+    local before = mock.http.count()
+    mock.advance(10)
+    eq(mock.http.count(), before, "no more requests")
+end)
+
+test("awaitMsg keeps polling after a transient failure", function()
+    local d = T.fresh()
+    mock.autoReply(500, {})
+    local name = d.awaitMsg("T", "42", function() end)
+    mock.advance(3)
+    ok(mock.timers[name], "still polling on 500")
+end)
+
+test("listGuildMembers only blocks the first page", function()
+    local d = T.fresh()
+    local function page(from, to)
+        local out = {}
+        for i = from, to do out[#out + 1] = { user = { id = tostring(i), username = "u" }, roles = {} } end
+        return out
+    end
+    mock.http.handler = function(req)
+        if req.url:find("after=1000", 1, true) then return { code = 200, body = page(1001, 1005) } end
+        return { code = 200, body = page(1, 1000) }
+    end
+    local res
+    d.listGuildMembers("T", "G", { blocking = true }, function(s, all) res = all end)
+    eq(#res, 1005)
+    eq(mock.http.log[1].blocking, true)
+    ok(not mock.http.log[2].blocking, "second page is not blocking")
+end)

@@ -4,7 +4,8 @@
 pcall(require, "reqwest")
 pcall(require, "gwsockets")
 
-local userAgent = "DisFlip (https://github.com/Zynarix/disFlip/, 1.0)"
+-- Discord requires bots to identify as "DiscordBot ($url, $versionNumber)"
+local userAgent = "DiscordBot (https://github.com/Zynarix/disFlip, 1.0)"
 local api = "https://discord.com/api/v10"
 local wss = "wss://gateway.discord.gg/?v=10&encoding=json"
 
@@ -212,7 +213,9 @@ disFlip._bareToken = bareToken
 local routeBuckets = {}    -- routeKey -> bucket
 local sharedBuckets = {}   -- "<discord bucket hash>:<major id>" -> bucket
 local bucketSeq = 0
-local globalState = { blockedUntil = 0, windowStart = 0, count = 0 }
+local globalStates = {}   -- token id -> { blockedUntil, windowStart, count }
+local tokenIds = {}       -- bare token -> small number used in bucket keys
+local tokenSeq = 0
 local GLOBAL_PER_SECOND = 45 -- Discord allows 50, stay below it
 local pump
 
@@ -239,7 +242,36 @@ local function routeOf(method, path)
         prev = seg
     end
     if segs[1] == "interactions" then major = "interaction" end
+    -- the top-level resource of a webhook route is the webhook id AND its token
+    -- (interaction followups all use the application id with a per-interaction token)
+    if segs[1] == "webhooks" and segs[2] and segs[3] then
+        major = "webhooks/" .. segs[2] .. "/" .. segs[3]
+    end
     return method .. " /" .. table.concat(out, "/"), major or "global"
+end
+
+-- Buckets and the global limit belong to a token (a bot), not to the process:
+-- two bots in one server must not slow each other down. Requests without a
+-- token (webhooks, interactions) share id 0.
+local function tokenIdOf(token)
+    if token == nil then return 0 end
+    local key = bareToken(token)
+    local id_ = tokenIds[key]
+    if not id_ then
+        tokenSeq = tokenSeq + 1
+        id_ = tokenSeq
+        tokenIds[key] = id_
+    end
+    return id_
+end
+
+local function globalFor(tokenId)
+    local g = globalStates[tokenId]
+    if not g then
+        g = { blockedUntil = 0, windowStart = 0, count = 0 }
+        globalStates[tokenId] = g
+    end
+    return g
 end
 
 local function getBucket(routeKey)
@@ -290,14 +322,16 @@ local function waitTime(bucket, job)
     local wait = 0
 
     if not job.noGlobal then
-        if globalState.blockedUntil > t then
-            wait = math.max(wait, globalState.blockedUntil - t)
+        local g = globalFor(job.tokenId)
+        if g.blockedUntil > t then
+            wait = math.max(wait, g.blockedUntil - t)
         end
-        if t - globalState.windowStart >= 1 then
-            globalState.windowStart, globalState.count = t, 0
+        if t - g.windowStart >= 1 then
+            g.windowStart, g.count = t, 0
         end
-        if globalState.count >= GLOBAL_PER_SECOND then
-            wait = math.max(wait, globalState.windowStart + 1 - t)
+        -- urgent (blocking) jobs ignore our own soft limit, never Discord's announced ones
+        if g.count >= GLOBAL_PER_SECOND and not job.urgent then
+            wait = math.max(wait, g.windowStart + 1 - t)
         end
     end
 
@@ -320,7 +354,7 @@ end
 local function learnBucket(bucket, job, h)
     local hash = h["x-ratelimit-bucket"]
     if hash then
-        local shareKey = hash .. ":" .. job.major
+        local shareKey = hash .. ":" .. job.major .. ":" .. job.tokenId
         local shared = sharedBuckets[shareKey]
         if shared and shared ~= bucket then
             -- Another route already uses this Discord bucket: merge into it.
@@ -357,7 +391,8 @@ local function onResponse(bucket, job, code, body, headers)
         dlog("429 on", job.method, job.path, "retry after", retry, isGlobal and "(global)" or "")
         if job.retries <= (job.maxRetries or disFlip.maxRetries) then
             if isGlobal then
-                globalState.blockedUntil = math.max(globalState.blockedUntil, now() + retry)
+                local g = globalFor(job.tokenId)
+                g.blockedUntil = math.max(g.blockedUntil, now() + retry)
             else
                 live.remaining = 0
                 live.resetAt = math.max(live.resetAt, now() + retry)
@@ -399,7 +434,7 @@ end
 local function send(bucket, job)
     local headers = copy(job.headers)
     if not job.noAuth then headers["Authorization"] = authHeader(job.token) end
-    headers["User-Agent"] = userAgent
+    headers["User-Agent"] = disFlip.userAgent or userAgent
     if job.reason then headers["X-Audit-Log-Reason"] = disFlip.urlEncode(job.reason) end
 
     local body, ctype
@@ -424,7 +459,10 @@ local function send(bucket, job)
     }
     if job.blocking and job.syncPump then req.blocking = true end
 
-    if not job.noGlobal then globalState.count = globalState.count + 1 end
+    if not job.noGlobal then
+        local g = globalFor(job.tokenId)
+        g.count = g.count + 1
+    end
     dlog(job.method, job.url)
     reqwest(req)
 end
@@ -455,8 +493,9 @@ end
 --   opts.body     table (encoded as JSON) or string
 --   opts.reason   X-Audit-Log-Reason
 --   opts.noAuth   do not send the Authorization header (webhooks, interactions)
---   opts.blocking ask reqwest to block until the answer (only used if the
---                 request does not have to wait in the queue)
+--   opts.blocking ask reqwest to block until the answer. The request skips the
+--                 queue and our own 45/s limit, but still waits (and then
+--                 completes asynchronously) if Discord announced a rate limit.
 --   callback(success: boolean, data: table, status: number, headers: table)
 function disFlip.request(token, opts, callback)
     local method = (opts.method or "GET"):upper()
@@ -468,7 +507,7 @@ function disFlip.request(token, opts, callback)
         token = token,
         method = method,
         path = path,
-        url = api .. path,
+        url = (disFlip.apiBase or api) .. path,
         body = opts.body,
         contentType = opts.contentType,
         headers = opts.headers,
@@ -479,12 +518,30 @@ function disFlip.request(token, opts, callback)
         timeout = opts.timeout,
         maxRetries = opts.maxRetries,
         major = major,
+        tokenId = tokenIdOf(opts.noAuth and nil or token),
         callback = callback,
     }
 
     pruneBuckets()
-    local bucket = getBucket(routeKey .. "@" .. major)
+    local bucket = getBucket(routeKey .. "@" .. major .. "#" .. job.tokenId)
     if bucket.merged then bucket = bucket.merged end
+
+    if job.blocking then
+        -- The legacy functions that return a value need the answer before they
+        -- return, so a blocking request is not queued behind others: it is sent
+        -- right away unless Discord itself told us to wait (a 429 or an empty bucket).
+        job.urgent = true
+        if waitTime(bucket, job) <= 0 then
+            bucket.inflight = bucket.inflight + 1
+            if bucket.remaining ~= nil then bucket.remaining = bucket.remaining - 1 end
+            job.syncPump = true
+            send(bucket, job)
+            job.syncPump = nil
+            return
+        end
+        job.urgent = nil
+    end
+
     bucket.queue[#bucket.queue + 1] = job
     job.syncPump = true
     pump(bucket)
@@ -597,6 +654,10 @@ end
 
 -- Read messages. The legacy callback gets the plain message list; use
 -- disFlip.getMessages for the (success, data, status) style.
+-- The request is sent without waiting in the queue, so the returned list is
+-- normally complete. If Discord asked us to wait (HTTP 429 / empty bucket) the
+-- answer cannot be had synchronously: the returned table is then filled in
+-- place as soon as the reply arrives (and the callback is called).
 function disFlip.msgRead(token, channel, callback)
     local ret = {}
     disFlip.request(token, {
@@ -605,13 +666,13 @@ function disFlip.msgRead(token, channel, callback)
         query = { limit = 50 }
     }, function(ok, data, status)
         if ok then
-            ret = data
-            if callback then callback(data) end
+            for i = 1, #data do ret[i] = data[i] end
+            if callback then callback(ret) end
         else
             warn("Read messages error: HTTP " .. tostring(status))
         end
     end)
-    return ret or {}
+    return ret
 end
 
 ----------------------------------------------------------------------
@@ -656,9 +717,14 @@ function disFlip.awaitMsg(token, chan, callback)
         busy = true
         local query = { limit = 50 }
         if newest then query.after = newest end
-        disFlip.request(token, { path = "/channels/" .. tostring(chan) .. "/messages", query = query }, function(ok, data)
+        disFlip.request(token, { path = "/channels/" .. tostring(chan) .. "/messages", query = query }, function(ok, data, status)
             busy = false
-            if not ok then return end
+            if not ok then
+                warn("Await messages error: HTTP " .. tostring(status))
+                -- missing access / unknown channel / bad token will not fix themselves
+                if status == 401 or status == 403 or status == 404 then timer.Remove(name) end
+                return
+            end
             if not newest then
                 -- first poll only remembers the newest message already there
                 newest = "0"
@@ -688,6 +754,7 @@ end
 --   opts.after   start after this user id
 --   opts.single  fetch one page only
 --   opts.maxPages safety limit (default 1000)
+--   opts.blocking make the first page blocking (later pages never are)
 --   callback(success, members: array, status)
 -- Requires the GUILD_MEMBERS privileged intent to be enabled for the bot.
 function disFlip.listGuildMembers(token, guild, opts, callback)
@@ -700,7 +767,7 @@ function disFlip.listGuildMembers(token, guild, opts, callback)
     local function page(after)
         pages = pages + 1
         disFlip.request(token, {
-            blocking = opts.blocking,
+            blocking = opts.blocking and pages == 1, -- never chain blocking requests, they freeze the server
             path = "/guilds/" .. tostring(guild) .. "/members",
             query = { limit = limit, after = after }
         }, function(ok, data, status, headers)
@@ -728,7 +795,9 @@ function disFlip.getGuildMembers(token, guild, callback)
             warn("Members error: HTTP " .. tostring(status))
             return
         end
-        disFlip.request(token, { blocking = true, path = "/guilds/" .. tostring(guild) .. "/roles" }, function(ok2, roles, status2)
+        -- block only when everything fitted into the one (blocking) page
+        local single = #members < 1000
+        disFlip.request(token, { blocking = single, path = "/guilds/" .. tostring(guild) .. "/roles" }, function(ok2, roles, status2)
             if not ok2 then
                 warn("Roles error: HTTP " .. tostring(status2))
                 return
@@ -2053,7 +2122,7 @@ function Gateway:connect()
     self.hbAcked = true
     self.gotHello = false
     self.hbSentAt = nil
-    ws:setHeader("User-Agent", userAgent)
+    ws:setHeader("User-Agent", disFlip.userAgent or userAgent)
 
     local gw = self
     local function current() return gw.ws == ws and gw.gen == gen and not gw.stopped end

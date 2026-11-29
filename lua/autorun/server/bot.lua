@@ -39,31 +39,38 @@ function dsBot_mt.__call(_, token, guild)
     protected[self] = { p__token = token, p__hooks = {}, p__router = disFlip.createRouter(token) }
     rawset(self, "guild", guild and tostring(guild) or nil)
     rawset(self, "commandDefs", {})
-    if self:Auth() then
-        if disFlip.debug then
-            print("Bot authorized" .. (guild and (" for guild " .. tostring(guild)) or ""))
-        end
-        return self
-    else
+    local ok = self:Auth()
+    if ok == false then
         error("disFlip bot can't auth()!", 2)
     end
+    -- ok == nil: the answer is still on its way (Discord asked us to wait). The
+    -- bot is usable, bot.user / bot.id are filled in when it arrives.
+    if disFlip.debug then
+        print("Bot " .. (ok and "authorized" or "created, authorization pending") .. (guild and (" for guild " .. tostring(guild)) or ""))
+    end
+    return self
 end
 
 ----------------------------------------------------------------------
 -- Auth and identity
 ----------------------------------------------------------------------
 
--- Returns true if the token is valid. Also fills bot.user.
-function dsBot:Auth()
-    local ok = false
+-- Returns true if the token is valid and false if Discord rejected it. Also fills bot.user.
+-- Returns nil if the answer has not arrived yet (the request had to wait for a
+-- rate limit); bot.user / bot.id are then filled in later.
+-- An optional callback(success) is called with the final result.
+function dsBot:Auth(callback)
+    local ok = nil
     disFlip.auth(self.p__token, function(success, res)
         if success and res then
             ok = true
             self.user = res
             self.id = res.id
         else
+            ok = false
             print("Auth failed: " .. util.TableToJSON(res or {}))
         end
+        if callback then callback(ok) end
     end)
     return ok
 end
