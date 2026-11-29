@@ -89,10 +89,12 @@ local function safeCall(fn, ...)
 end
 
 -- Printed once per process, used for deprecation notes.
-local warnedOnce = {}
+local warnedOnce, warnedCount = {}, 0
 local function warnOnce(key, ...)
-    if warnedOnce[key] or disFlip.deprecationWarnings == false then return end
+    if warnedOnce[key] then return end
+    if warnedCount >= 200 then warnedOnce, warnedCount = {}, 0 end -- never grow without bound
     warnedOnce[key] = true
+    warnedCount = warnedCount + 1
     local parts = {}
     for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
     print("[DisFlip] " .. table.concat(parts, " "))
@@ -708,6 +710,24 @@ local function call(token, method, path, body, callback, extra)
 end
 
 
+-- REST path from parts. Every part has to be a plain id / name: a missing id or one
+-- with "/", "?" or spaces would silently hit another endpoint, so it is an error.
+local function path(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        local v = (select(i, ...))
+        if v == nil or v == "" then
+            error("disFlip: missing id in REST path (argument " .. i .. " of " .. select("#", ...) .. " is " .. tostring(v) .. ")", 3)
+        end
+        v = tostring(v)
+        if not v:find("^[%w_%.@:%%%-]+$") then
+            error("disFlip: invalid id '" .. v .. "': ids are digits (as a string), names contain only letters, digits and _ - . @", 3)
+        end
+        parts[i] = v
+    end
+    return "/" .. table.concat(parts, "/")
+end
+
 -- Builds a request callback for the legacy functions: failures are printed
 -- (as before) unless a callback is there to take them.
 local function legacyLog(label, hasCallback)
@@ -745,6 +765,170 @@ function disFlip.auth(token, callback)
     end)
 end
 
+-- Discord limits for message payloads. Plain numbers, change them if Discord does.
+disFlip.limits = {
+    content = 2000,
+    embeds = 10,
+    embedTotal = 6000,       -- characters over all embeds of one message
+    embedTitle = 256, embedDescription = 4096, embedFields = 25, embedFieldName = 256,
+    embedFieldValue = 1024, embedFooter = 2048, embedAuthor = 256,
+    actionRows = 5,          -- 40 top level components with the IS_COMPONENTS_V2 flag
+    rowButtons = 5,
+    stickers = 3,
+    reason = 512,
+    username = 80,           -- webhook username
+}
+
+-- What to do with a payload that breaks a limit:
+--   "warn"     print a warning once per problem and send it as it is (Discord answers 400)
+--   "truncate" print a warning and cut the content (and embed texts) to fit
+--   "error"    raise an error
+--   "off"      do not check
+disFlip.limitMode = "warn"
+
+local function strlen(s)
+    -- characters, not bytes
+    return #tostring(s):gsub("[\128-\191]", "")
+end
+
+local function embedChars(e)
+    local n = 0
+    if type(e.title) == "string" then n = n + strlen(e.title) end
+    if type(e.description) == "string" then n = n + strlen(e.description) end
+    if type(e.footer) == "table" and e.footer.text then n = n + strlen(e.footer.text) end
+    if type(e.author) == "table" and e.author.name then n = n + strlen(e.author.name) end
+    if type(e.fields) == "table" then
+        for _, f in ipairs(e.fields) do
+            n = n + strlen(f.name or "") + strlen(f.value or "")
+        end
+    end
+    return n
+end
+
+-- Check a message payload (a table, a string is always fine unless it is too long) against
+-- the Discord limits. Returns a list of readable problems, empty when the payload is fine.
+function disFlip.validatePayload(p)
+    local L, problems = disFlip.limits, {}
+    if type(p) == "string" then p = { content = p } end
+    if type(p) ~= "table" then return problems end
+    if type(p.content) == "string" and strlen(p.content) > L.content then
+        problems[#problems + 1] = "content has " .. strlen(p.content) .. " characters, the limit is " .. L.content ..
+            " (use disFlip.splitMessage / disFlip.sendLong)"
+    end
+    local embeds = p.embeds or (p.embed and { p.embed })
+    if type(embeds) == "table" then
+        if #embeds > L.embeds then
+            problems[#problems + 1] = "a message holds at most " .. L.embeds .. " embeds, got " .. #embeds
+        end
+        local total = 0
+        for i, e in ipairs(embeds) do
+            if type(e) == "table" then
+                local n = embedChars(e)
+                total = total + n
+                local pre = "embed " .. i .. ": "
+                if type(e.title) == "string" and strlen(e.title) > L.embedTitle then
+                    problems[#problems + 1] = pre .. "title is longer than " .. L.embedTitle
+                end
+                if type(e.description) == "string" and strlen(e.description) > L.embedDescription then
+                    problems[#problems + 1] = pre .. "description is longer than " .. L.embedDescription
+                end
+                if type(e.fields) == "table" then
+                    if #e.fields > L.embedFields then
+                        problems[#problems + 1] = pre .. "has " .. #e.fields .. " fields, the limit is " .. L.embedFields
+                    end
+                    for _, f in ipairs(e.fields) do
+                        if strlen(f.name or "") > L.embedFieldName or strlen(f.value or "") > L.embedFieldValue then
+                            problems[#problems + 1] = pre .. "a field name/value is too long (" .. L.embedFieldName .. "/" .. L.embedFieldValue .. ")"
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if total > L.embedTotal then
+            problems[#problems + 1] = "the embeds hold " .. total .. " characters together, the limit is " .. L.embedTotal
+        end
+    end
+    local comps = p.components
+    if type(comps) == "table" then
+        local v2 = type(p.flags) == "number" and math.floor(p.flags / 32768) % 2 == 1
+        local max = v2 and 40 or L.actionRows
+        if #comps > max then
+            problems[#problems + 1] = "a message holds at most " .. max .. " top level components, got " .. #comps
+        end
+        for i, row in ipairs(comps) do
+            if type(row) == "table" and row.type == 1 and type(row.components) == "table" and #row.components > L.rowButtons then
+                problems[#problems + 1] = "component row " .. i .. " has " .. #row.components .. " items, the limit is " .. L.rowButtons
+            end
+        end
+    end
+    if type(p.sticker_ids) == "table" and #p.sticker_ids > L.stickers then
+        problems[#problems + 1] = "at most " .. L.stickers .. " stickers per message"
+    end
+    if type(p.username) == "string" and strlen(p.username) > L.username then
+        problems[#problems + 1] = "webhook username is longer than " .. L.username
+    end
+    return problems
+end
+
+-- Applies disFlip.limitMode. Returns the (possibly cut) payload.
+local function enforceLimits(out)
+    local mode = disFlip.limitMode
+    if mode == "off" or mode == false then return out end
+    local problems = disFlip.validatePayload(out)
+    if #problems == 0 then return out end
+    local text = table.concat(problems, "; ")
+    if mode == "error" then error("disFlip: message payload breaks a Discord limit: " .. text, 4) end
+    warnOnce("limit:" .. text, "message payload breaks a Discord limit: " .. text)
+    if mode == "truncate" then
+        local L = disFlip.limits
+        if type(out.content) == "string" then out.content = clip(out.content, L.content) end
+        if type(out.embeds) == "table" then
+            local list = {}
+            for i, e in ipairs(out.embeds) do
+                if i > L.embeds then break end
+                if type(e) == "table" then
+                    e = copy(e)
+                    if type(e.title) == "string" then e.title = clip(e.title, L.embedTitle) end
+                    if type(e.description) == "string" then e.description = clip(e.description, L.embedDescription) end
+                end
+                list[#list + 1] = e
+            end
+            out.embeds = list
+        end
+    end
+    return out
+end
+
+-- Split a long text into pieces of at most `limit` characters (default 2000, the message
+-- limit) at line breaks, then spaces, only if needed in the middle of a word. UTF-8
+-- characters are never cut. Returns a list of strings (at least one).
+function disFlip.splitMessage(text, limit)
+    text = tostring(text == nil and "" or text)
+    limit = tonumber(limit) or disFlip.limits.content
+    if limit < 1 then error("splitMessage: limit must be at least 1", 2) end
+    local parts = {}
+    while strlen(text) > limit do
+        local head = clip(text, limit)
+        local nextChar = text:sub(#head + 1, #head + 1)
+        -- prefer the last line break, else the last space, if it is in the second half
+        local pos = head:match(".*()\n") or head:match(".*() ")
+        if nextChar == "\n" or nextChar == " " then
+            -- the piece ends exactly at a break
+            parts[#parts + 1] = head
+            text = text:sub(#head + 2)
+        elseif pos and pos > #head / 2 then
+            parts[#parts + 1] = text:sub(1, pos - 1)
+            text = text:sub(pos + 1)
+        else
+            parts[#parts + 1] = head
+            text = text:sub(#head + 1)
+        end
+    end
+    if text ~= "" or #parts == 0 then parts[#parts + 1] = text end
+    return parts
+end
+
 -- @ param channel id MUST be a STRING
 -- @ param msg string
 -- @ param embed table (one embed, or an array of embeds)
@@ -755,7 +939,7 @@ function disFlip.sendMessage(token, channel, msg, embed, callback)
     if embed then
         if embed[1] ~= nil then payload.embeds = embed else payload.embeds = { embed } end
     end
-    call(token, "POST", "/channels/" .. tostring(channel) .. "/messages", payload, chain("Send message", callback))
+    call(token, "POST", path("channels", channel, "messages"), enforceLimits(payload), chain("Send message", callback))
 end
 
 -- @ param title string
@@ -780,12 +964,12 @@ function disFlip.createChannel(token, guild, name, category, access, callback)
         permission_overwrites = access or {}
     }
     if category ~= nil then body.parent_id = tostring(category) end
-    call(token, "POST", "/guilds/" .. tostring(guild) .. "/channels", body, chain("Create channel", callback))
+    call(token, "POST", path("guilds", guild, "channels"), body, chain("Create channel", callback))
 end
 
 -- Delete channel
 function disFlip.deleteChannel(token, channel, callback)
-    call(token, "DELETE", "/channels/" .. tostring(channel), nil, chain("Delete channel", callback))
+    call(token, "DELETE", path("channels", channel), nil, chain("Delete channel", callback))
 end
 
 -- Read messages. The legacy callback gets the plain message list; use
@@ -798,7 +982,7 @@ function disFlip.msgRead(token, channel, callback)
     local ret = {}
     disFlip.request(token, {
         blocking = true,
-        path = "/channels/" .. tostring(channel) .. "/messages",
+        path = path("channels", channel, "messages"),
         query = { limit = 50 }
     }, function(ok, data, status)
         if ok then
@@ -853,7 +1037,7 @@ function disFlip.awaitMsg(token, chan, callback)
         busy = true
         local query = { limit = 50 }
         if newest then query.after = newest end
-        disFlip.request(token, { path = "/channels/" .. tostring(chan) .. "/messages", query = query }, function(ok, data, status)
+        disFlip.request(token, { path = path("channels", chan, "messages"), query = query }, function(ok, data, status)
             busy = false
             if not ok then
                 warn("Await messages error: HTTP " .. tostring(status))
@@ -904,7 +1088,7 @@ function disFlip.listGuildMembers(token, guild, opts, callback)
         pages = pages + 1
         disFlip.request(token, {
             blocking = opts.blocking and pages == 1, -- never chain blocking requests, they freeze the server
-            path = "/guilds/" .. tostring(guild) .. "/members",
+            path = path("guilds", guild, "members"),
             query = { limit = limit, after = after }
         }, function(ok, data, status, headers)
             if not ok then
@@ -933,7 +1117,7 @@ function disFlip.getGuildMembers(token, guild, callback)
         end
         -- block only when everything fitted into the one (blocking) page
         local single = #members < 1000
-        disFlip.request(token, { blocking = single, path = "/guilds/" .. tostring(guild) .. "/roles" }, function(ok2, roles, status2)
+        disFlip.request(token, { blocking = single, path = path("guilds", guild, "roles") }, function(ok2, roles, status2)
             if not ok2 then
                 warn("Roles error: HTTP " .. tostring(status2))
                 return
@@ -1318,7 +1502,7 @@ local function toPayload(p)
     if out.allowed_mentions == nil and disFlip.defaultAllowedMentions then
         out.allowed_mentions = disFlip.defaultAllowedMentions
     end
-    return out
+    return enforceLimits(out)
 end
 
 
@@ -1329,12 +1513,6 @@ local function reasonCb(a, b)
 end
 
 local function id(x) return tostring(x) end
-
-local function path(...)
-    local parts = {}
-    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
-    return "/" .. table.concat(parts, "/")
-end
 
 local function simple(label, token, method, p, body, callback, extra)
     call(token, method, p, body, chain(label, callback), extra)

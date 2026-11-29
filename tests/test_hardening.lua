@@ -87,3 +87,104 @@ test("an error inside disFlip.onError is ignored", function()
     eq(#mock.errors, 1)
     mock.errors = {}
 end)
+
+----------------------------------------------------------------------
+-- Discord limits, path validation, splitMessage
+----------------------------------------------------------------------
+
+test("validatePayload reports every broken limit", function()
+    local d = T.fresh()
+    eq(d.validatePayload("short"), {})
+    eq(d.validatePayload({ content = string.rep("a", 2000) }), {})
+    eq(#d.validatePayload({ content = string.rep("a", 2001) }), 1)
+    local many = {}
+    for i = 1, 11 do many[i] = { title = "t" } end
+    T.contains(d.validatePayload({ embeds = many })[1], "at most 10 embeds")
+    T.contains(d.validatePayload({ embeds = { { title = string.rep("x", 257) } } })[1], "title")
+    T.contains(d.validatePayload({ embeds = { { description = string.rep("x", 4097) } } })[1], "description")
+    local fields = {}
+    for i = 1, 26 do fields[i] = { name = "n", value = "v" } end
+    T.contains(d.validatePayload({ embeds = { { fields = fields } } })[1], "26 fields")
+    T.contains(d.validatePayload({ embeds = { { fields = { { name = "n", value = string.rep("v", 1025) } } } } })[1], "too long")
+    -- 4 x 2000 characters over several embeds exceed 6000 in total
+    local big = {}
+    for i = 1, 4 do big[i] = { description = string.rep("é", 2000) } end
+    T.contains(d.validatePayload({ embeds = big })[1], "6000")
+    local rows = {}
+    for i = 1, 6 do rows[i] = { type = 1, components = {} } end
+    T.contains(d.validatePayload({ components = rows })[1], "at most 5 top level")
+    eq(#d.validatePayload({ components = rows, flags = 32768 }), 0, "components v2 allow 40")
+    T.contains(d.validatePayload({ components = { { type = 1, components = { 1, 2, 3, 4, 5, 6 } } } })[1], "limit is 5")
+    T.contains(d.validatePayload({ sticker_ids = { 1, 2, 3, 4 } })[1], "stickers")
+    T.contains(d.validatePayload({ username = string.rep("u", 81) })[1], "username")
+    eq(d.validatePayload(nil), {})
+end)
+
+test("limit characters are counted as characters, not bytes", function()
+    local d = T.fresh()
+    eq(d.validatePayload({ content = string.rep("é", 2000) }), {}) -- 4000 bytes
+    eq(#d.validatePayload({ content = string.rep("é", 2001) }), 1)
+end)
+
+test("limitMode warn prints once and still sends", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    local long = string.rep("a", 2500)
+    d.sendMessage("T", "1", long)
+    d.sendMessage("T", "1", long)
+    eq(#T.lastBody().content, 2500)
+    local n = 0
+    for _, line in ipairs(mock.printed) do if line:find("breaks a Discord limit", 1, true) then n = n + 1 end end
+    eq(n, 1, "the same problem is reported once")
+end)
+
+test("limitMode truncate cuts content and embed texts", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    d.limitMode = "truncate"
+    d.sendMessageEx("T", "1", { content = string.rep("é", 2100), embeds = { { title = string.rep("t", 300) } } })
+    eq(#T.lastBody().content, 4000) -- 2000 characters, 2 bytes each
+    eq(#T.lastBody().embeds[1].title, 256)
+end)
+
+test("limitMode error raises, off skips the check", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    d.limitMode = "error"
+    T.throws(function() d.sendMessageEx("T", "1", string.rep("a", 2001)) end, "Discord limit")
+    eq(mock.http.count(), 0)
+    d.limitMode = "off"
+    d.sendMessageEx("T", "1", string.rep("a", 2001))
+    eq(mock.http.count(), 1)
+end)
+
+test("REST paths reject missing and malformed ids", function()
+    local d = T.fresh()
+    mock.autoReply(200, {})
+    T.throws(function() d.getMessage("T", nil, "1") end, "missing id")
+    T.throws(function() d.getMessage("T", "1", "") end, "missing id")
+    T.throws(function() d.getChannel("T", "1/../2") end, "invalid id")
+    T.throws(function() d.getChannel("T", "1?x=2") end, "invalid id")
+    T.throws(function() d.sendMessage("T", nil, "hi") end, "missing id")
+    T.throws(function() d.deleteChannel("T", nil) end, "missing id")
+    eq(mock.http.count(), 0)
+    d.getChannel("T", 123) -- a number is still accepted
+    eq(mock.http.last().url, "https://discord.com/api/v10/channels/123")
+    d.addRole("T", "1", "2", "3")
+    d.getMember("T", "1", "@me")
+    ok(mock.http.last().url:find("/members/@me", 1, true))
+end)
+
+test("splitMessage splits at line breaks, spaces and never inside a character", function()
+    local d = T.fresh()
+    eq(d.splitMessage("short"), { "short" })
+    eq(d.splitMessage(""), { "" })
+    eq(d.splitMessage("aaaa\nbbbb\ncccc", 9), { "aaaa\nbbbb", "cccc" })
+    eq(d.splitMessage("one two three four", 9), { "one two", "three", "four" })
+    eq(d.splitMessage("abcdefghij", 4), { "abcd", "efgh", "ij" })
+    local parts = d.splitMessage(string.rep("é", 25), 10)
+    eq(#parts, 3)
+    for _, p in ipairs(parts) do ok(#p % 2 == 0, "no half characters") end
+    for _, p in ipairs(d.splitMessage(string.rep("word ", 1000))) do ok(#p <= 2000) end
+    T.throws(function() d.splitMessage("x", 0) end, "limit must be")
+end)
