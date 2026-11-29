@@ -1,5 +1,12 @@
 -- disFlip: Discord REST + Gateway library for Garry's Mod (reqwest + gwsockets)
 -- https://github.com/Zynarix/disFlip
+--
+-- Layout of this file (search for the title between the "-----" lines):
+--   Constants -> Small helpers / JSON / Misc string helpers -> Request layer
+--   -> REST (messages, reactions, guilds, threads, webhooks, ...) -> Legacy API
+--   -> Embed builder -> Components -> Gateway (cache, connection, event objects)
+--   -> Interactions (commands, responses, context, router) -> Utilities
+-- Documentation: README.md
 
 pcall(require, "reqwest")
 pcall(require, "gwsockets")
