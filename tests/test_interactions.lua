@@ -558,3 +558,113 @@ test("clear removes all handlers", function()
     r:clear()
     eq(r:handle(slash("a")), false)
 end)
+
+----------------------------------------------------------------------
+-- review fixes: ephemeral after defer, ack ordering, nested option order
+----------------------------------------------------------------------
+
+test("Reply(x, true) after a public Defer deletes the thinking message and answers ephemerally", function()
+    local d = setup()
+    local ctx = d.newContext("T", slash("slow"))
+    ctx:Defer()                      -- public, like the auto-defer
+    mock.http.clear()
+    ctx:Reply("secret", true)
+    eq(mock.http.log[1].method, "DELETE")
+    eq(mock.http.log[1].url, BASE .. "/webhooks/APP/ITOKEN/messages/@original")
+    eq(mock.http.log[2].method, "POST")
+    eq(mock.http.log[2].url, BASE .. "/webhooks/APP/ITOKEN")
+    eq(mock.http.log[2].json.content, "secret")
+    eq(mock.http.log[2].json.flags, 64)
+end)
+
+test("Reply(x, true) after an ephemeral Defer just edits the original", function()
+    local d = setup()
+    local ctx = d.newContext("T", slash("slow"))
+    ctx:Defer(true)
+    eq(T.lastBody().data.flags, 64)
+    mock.http.clear()
+    ctx:Reply("secret", true)
+    eq(mock.http.count(), 1)
+    eq(last().method, "PATCH")
+end)
+
+test("a public Reply after a public Defer is a plain edit", function()
+    local d = setup()
+    local ctx = d.newContext("T", slash("slow"))
+    ctx:Defer()
+    mock.http.clear()
+    ctx:Reply("hello")
+    eq(mock.http.count(), 1)
+    eq(last().method, "PATCH")
+end)
+
+test("the auto-defer is public, a late ephemeral Reply still ends up private", function()
+    local d = setup()
+    local r = d.createRouter("T")
+    local held
+    r:command("slow", function(ctx) held = ctx end)
+    r:handle(slash("slow"))
+    mock.advance(3)
+    eq(T.lastBody().type, 5)
+    mock.http.clear()
+    held:Reply("private", true)
+    eq(mock.http.log[#mock.http.log].json.flags, 64)
+    eq(mock.http.log[#mock.http.log].method, "POST")
+end)
+
+test("Reply after Defer waits until the defer request has finished", function()
+    local d = T.fresh()
+    local pending = {}
+    mock.http.handler = function(req) pending[#pending + 1] = req end
+    local ctx = d.newContext("T", slash("slow"))
+    ctx:Defer()
+    ctx:Reply("done")
+    eq(mock.http.count(), 1, "only the defer was sent")
+    mock.http.complete(pending[1], 204, "")
+    eq(mock.http.count(), 2, "the edit follows once the defer was answered")
+    eq(mock.http.log[2].method, "PATCH")
+end)
+
+test("Followup after a failed defer is still sent (not stuck)", function()
+    local d = T.fresh()
+    local pending = {}
+    mock.http.handler = function(req) pending[#pending + 1] = req end
+    local ctx = d.newContext("T", slash("slow"))
+    ctx:Defer()
+    ctx:Followup("later")
+    mock.http.fail(pending[1], "x", "boom")
+    eq(mock.http.count(), 2)
+end)
+
+test("nested options of subcommands and groups are sorted, required first", function()
+    local d = setup()
+    local cmd = d.slashCommand("admin", "Admin tools", {
+        d.option("subcommand", "ban", "Ban", { options = {
+            d.option("string", "reason", "Why"),
+            d.option("user", "target", "Who", { required = true }),
+        } }),
+        d.option("group", "tools", "Tools", { options = {
+            d.option("subcommand", "kick", "Kick", { options = {
+                d.option("string", "note", "Note"),
+                d.option("user", "who", "Who", { required = true }),
+            } }),
+        } }),
+    })
+    eq(cmd.options[1].options[1].name, "target")
+    eq(cmd.options[1].options[2].name, "reason")
+    eq(cmd.options[2].options[1].options[1].name, "who")
+    eq(cmd.options[2].options[1].options[2].name, "note")
+    eq(cmd.options[1].name, "ban", "subcommands keep their order")
+end)
+
+test("registerCommands sorts nested options of hand written command tables", function()
+    local d = setup()
+    mock.http.handler = function() return { code = 200, body = {} } end
+    d.registerCommands("T", "APP", { { type = 1, name = "x", description = "x", options = {
+        { type = 1, name = "sub", description = "s", options = {
+            { type = 3, name = "a", description = "a" },
+            { type = 3, name = "b", description = "b", required = true },
+        } }
+    } } })
+    eq(mock.http.last().json[1].options[1].options[1].name, "b")
+end)

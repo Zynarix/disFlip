@@ -1912,7 +1912,14 @@ function Gateway:WaitFor(event, filter, timeout, callback)
     if callback == nil then
         co = coroutine.running()
         if not co then error("WaitFor needs a callback outside of a coroutine", 2) end
-        callback = function(...) coroutine.resume(co, ...) end
+        callback = function(...)
+            local ok, err = coroutine.resume(co, ...)
+            if not ok then
+                -- an error in the user's coroutine after the wait must not vanish
+                local msg = "[DisFlip] error in coroutine after WaitFor: " .. debug.traceback(co, tostring(err)) .. "\n"
+                if ErrorNoHalt then ErrorNoHalt(msg) else print(msg) end
+            end
+        end
     end
     waitSeq = waitSeq + 1
     local hid, tname, done = "__wait" .. waitSeq, "DisFlipWait_" .. waitSeq, false
@@ -2296,6 +2303,23 @@ local optionKinds = {
     mentionable = 9, number = 10, float = 10, attachment = 11
 }
 
+-- Discord rejects a command whose required options come after optional ones, at
+-- EVERY nesting level (the options of subcommands and groups too). Subcommands
+-- and groups themselves keep their order. Returns a new list; option tables that
+-- hold nested options are copied, the caller's tables are not changed.
+local function sortOptions(options)
+    local req, opt = {}, {}
+    for _, o in ipairs(options or {}) do
+        if type(o) == "table" and type(o.options) == "table" and #o.options > 0 then
+            o = copy(o)
+            o.options = sortOptions(o.options)
+        end
+        if o.required then req[#req + 1] = o else opt[#opt + 1] = o end
+    end
+    for _, o in ipairs(opt) do req[#req + 1] = o end
+    return req
+end
+
 -- Command option. kind: a name ("string", "integer", "boolean", "user", "channel", "role",
 -- "mentionable", "number", "attachment", "subcommand", "group") or a number.
 -- opts: required, choices ({ {name=, value=} } or plain values), min_value, max_value,
@@ -2326,18 +2350,8 @@ function disFlip.option(kind, name, description, opts)
     for _, k in ipairs({ "min_value", "max_value", "min_length", "max_length", "channel_types", "autocomplete", "options" }) do
         if opts[k] ~= nil then o[k] = opts[k] end
     end
+    if o.options then o.options = sortOptions(o.options) end
     return o
-end
-
--- Required options have to come first or Discord rejects the command.
--- Subcommands keep their order.
-local function sortOptions(options)
-    local req, opt = {}, {}
-    for _, o in ipairs(options or {}) do
-        if o.required then req[#req + 1] = o else opt[#opt + 1] = o end
-    end
-    for _, o in ipairs(opt) do req[#req + 1] = o end
-    return req
 end
 
 -- Slash command definition.
@@ -2370,6 +2384,15 @@ end
 function disFlip.messageCommand(name, extra)
     local cmd = copy(extra)
     cmd.type, cmd.name = 3, tostring(name)
+    return cmd
+end
+
+-- A command given as a plain table gets the same option ordering as one built
+-- with slashCommand (nested options included).
+local function normalizeCommand(cmd)
+    if type(cmd) ~= "table" or type(cmd.options) ~= "table" or #cmd.options == 0 then return cmd end
+    cmd = copy(cmd)
+    cmd.options = sortOptions(cmd.options)
     return cmd
 end
 
@@ -2406,7 +2429,9 @@ function disFlip.registerCommands(token, appId, commands, guild, callback)
             if callback then callback(false, id_, status) end
             return
         end
-        call(token, "PUT", commandsPath(id_, guild), json.array(commands or {}), chain("Register commands", callback))
+        local list = {}
+        for i, c in ipairs(commands or {}) do list[i] = normalizeCommand(c) end
+        call(token, "PUT", commandsPath(id_, guild), json.array(list), chain("Register commands", callback))
     end)
 end
 
@@ -2418,7 +2443,7 @@ function disFlip.registerCommand(token, appId, command, guild, callback)
             if callback then callback(false, id_, status) end
             return
         end
-        call(token, "POST", commandsPath(id_, guild), command, chain("Register command", callback))
+        call(token, "POST", commandsPath(id_, guild), normalizeCommand(command), chain("Register command", callback))
     end)
 end
 
@@ -2757,7 +2782,7 @@ function disFlip.newContext(token, interaction)
     ctx.subcommand, ctx.group, ctx.focused = state.subcommand, state.group, state.focused
     ctx.resolved = ctx.data.resolved or {}
     if ctx.type == disFlip.interactionTypes.MODAL_SUBMIT then ctx.fields = disFlip.modalValues(ctx.data) end
-    ctx.acked, ctx.deferred = false, false
+    ctx.acked, ctx.deferred, ctx.ackPending = false, false, false
     return ctx
 end
 
@@ -2804,7 +2829,34 @@ function Ctx:HasPermission(flag) return disFlip.hasPermission(self.permissions, 
 
 local function ack(self)
     self.acked = true
+    self.ackPending = true
     timer.Remove("DisFlipAD_" .. tostring(self.id))
+end
+
+-- The callback request has to be finished before anything is sent to the
+-- /webhooks/... routes (edit original, followups), otherwise Discord can answer
+-- 404 "Unknown Webhook". Calls made in between wait here.
+local function ackDone(self, callback)
+    return function(ok, data, status, ...)
+        self.ackPending = false
+        local waiting = self.afterAck
+        self.afterAck = nil
+        if callback then
+            safeCall(callback, ok, data, status, ...)
+        elseif not ok then
+            warn("Interaction response error: HTTP " .. tostring(status) .. " " .. json.encode(data))
+        end
+        for _, fn in ipairs(waiting or {}) do fn() end
+    end
+end
+
+local function afterAck(self, fn)
+    if self.ackPending then
+        self.afterAck = self.afterAck or {}
+        self.afterAck[#self.afterAck + 1] = fn
+    else
+        fn()
+    end
 end
 
 local function ctxArgs(a, b)
@@ -2814,17 +2866,32 @@ end
 
 -- Send the first answer; a later call becomes a followup. After Defer() the first
 -- Reply replaces the "thinking..." message. payload: string or message table.
+-- Whether a message is ephemeral is decided by the callback that acknowledged the
+-- interaction: Discord ignores flags when the original is edited. If the
+-- interaction was deferred publicly (also by the auto-defer) and ephemeral = true
+-- is asked for, the public "thinking..." message is deleted and the answer is
+-- sent as an ephemeral followup instead.
 function Ctx:Reply(payload, ephemeral, callback)
     ephemeral, callback = ctxArgs(ephemeral, callback)
     if not self.acked then
         ack(self)
-        return disFlip.interactionReply(self.interaction, payload, ephemeral, callback)
+        return disFlip.interactionReply(self.interaction, payload, ephemeral, ackDone(self, callback))
     end
+    local ctx = self
     if self.deferred and not self.answered then
         self.answered = true
-        return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+        if ephemeral and not self.deferEphemeral and not self.updateDefer then
+            afterAck(self, function()
+                disFlip.interactionDeleteOriginal(ctx.interaction, function()
+                    disFlip.interactionFollowup(ctx.interaction, payload, true, callback)
+                end)
+            end)
+            return
+        end
+        afterAck(self, function() disFlip.interactionEditOriginal(ctx.interaction, payload, callback) end)
+        return
     end
-    return disFlip.interactionFollowup(self.interaction, payload, ephemeral, callback)
+    afterAck(self, function() disFlip.interactionFollowup(ctx.interaction, payload, ephemeral, callback) end)
 end
 
 -- Acknowledge, answer later with Reply / Edit / Followup
@@ -2836,7 +2903,8 @@ function Ctx:Defer(ephemeral, callback)
     end
     ack(self)
     self.deferred = true
-    disFlip.interactionDefer(self.interaction, ephemeral, callback)
+    self.deferEphemeral = ephemeral and true or false
+    disFlip.interactionDefer(self.interaction, ephemeral, ackDone(self, callback))
 end
 
 -- Components and modals opened from a message: acknowledge without any visible change
@@ -2846,8 +2914,8 @@ function Ctx:DeferUpdate(callback)
         return
     end
     ack(self)
-    self.deferred, self.answered = true, true
-    disFlip.interactionDeferUpdate(self.interaction, callback)
+    self.deferred, self.answered, self.updateDefer = true, true, true
+    disFlip.interactionDeferUpdate(self.interaction, ackDone(self, callback))
 end
 
 -- Components: edit the message the component is on
@@ -2855,9 +2923,10 @@ function Ctx:Update(payload, callback)
     if not self.acked then
         ack(self)
         self.answered = true
-        return disFlip.interactionUpdate(self.interaction, payload, callback)
+        return disFlip.interactionUpdate(self.interaction, payload, ackDone(self, callback))
     end
-    return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionEditOriginal(ctx.interaction, payload, callback) end)
 end
 
 -- Edit the original response (or, for components, the message the component is on)
@@ -2865,27 +2934,32 @@ function Ctx:Edit(payload, callback)
     if not self.acked and self.type == disFlip.interactionTypes.MESSAGE_COMPONENT then
         return self:Update(payload, callback)
     end
-    return disFlip.interactionEditOriginal(self.interaction, payload, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionEditOriginal(ctx.interaction, payload, callback) end)
 end
 Ctx.EditOriginal = Ctx.Edit
 
 function Ctx:Delete(callback)
-    return disFlip.interactionDeleteOriginal(self.interaction, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionDeleteOriginal(ctx.interaction, callback) end)
 end
 
 -- Extra message. Before the first response it is sent as the response itself.
 function Ctx:Followup(payload, ephemeral, callback)
     ephemeral, callback = ctxArgs(ephemeral, callback)
     if not self.acked then return self:Reply(payload, ephemeral, callback) end
-    return disFlip.interactionFollowup(self.interaction, payload, ephemeral, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionFollowup(ctx.interaction, payload, ephemeral, callback) end)
 end
 
 function Ctx:EditFollowup(message, payload, callback)
-    return disFlip.interactionEditFollowup(self.interaction, message, payload, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionEditFollowup(ctx.interaction, message, payload, callback) end)
 end
 
 function Ctx:DeleteFollowup(message, callback)
-    return disFlip.interactionDeleteFollowup(self.interaction, message, callback)
+    local ctx = self
+    afterAck(self, function() disFlip.interactionDeleteFollowup(ctx.interaction, message, callback) end)
 end
 
 -- Show a modal (disFlip.modal(...)). Has to be the first response.
@@ -2895,13 +2969,13 @@ function Ctx:Modal(modal, callback)
         return
     end
     ack(self)
-    return disFlip.interactionModal(self.interaction, modal, callback)
+    return disFlip.interactionModal(self.interaction, modal, ackDone(self, callback))
 end
 
 function Ctx:Autocomplete(choices, callback)
     if self.acked then return end
     ack(self)
-    return disFlip.interactionAutocomplete(self.interaction, choices, callback)
+    return disFlip.interactionAutocomplete(self.interaction, choices, ackDone(self, callback))
 end
 
 -- Send an ordinary message into the channel of the interaction (needs the bot token)
