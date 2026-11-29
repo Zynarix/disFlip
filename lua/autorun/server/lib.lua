@@ -757,6 +757,715 @@ function disFlip.getGuildMembers(token, guild, callback)
     end)
 end
 
+----------------------------------------------------------------------
+-- Constants and small utilities
+----------------------------------------------------------------------
+
+disFlip.channelTypes = {
+    GUILD_TEXT = 0,
+    DM = 1,
+    GUILD_VOICE = 2,
+    GROUP_DM = 3,
+    GUILD_CATEGORY = 4,
+    GUILD_ANNOUNCEMENT = 5,
+    ANNOUNCEMENT_THREAD = 10,
+    PUBLIC_THREAD = 11,
+    PRIVATE_THREAD = 12,
+    GUILD_STAGE_VOICE = 13,
+    GUILD_DIRECTORY = 14,
+    GUILD_FORUM = 15,
+    GUILD_MEDIA = 16
+}
+
+-- Permission bits. They stay below 2^53, so they are exact as Lua doubles.
+-- The REST API wants them as decimal strings: use disFlip.permissionString().
+disFlip.permissions = {
+    CREATE_INSTANT_INVITE = 2 ^ 0,
+    KICK_MEMBERS = 2 ^ 1,
+    BAN_MEMBERS = 2 ^ 2,
+    ADMINISTRATOR = 2 ^ 3,
+    MANAGE_CHANNELS = 2 ^ 4,
+    MANAGE_GUILD = 2 ^ 5,
+    ADD_REACTIONS = 2 ^ 6,
+    VIEW_AUDIT_LOG = 2 ^ 7,
+    PRIORITY_SPEAKER = 2 ^ 8,
+    STREAM = 2 ^ 9,
+    VIEW_CHANNEL = 2 ^ 10,
+    SEND_MESSAGES = 2 ^ 11,
+    SEND_TTS_MESSAGES = 2 ^ 12,
+    MANAGE_MESSAGES = 2 ^ 13,
+    EMBED_LINKS = 2 ^ 14,
+    ATTACH_FILES = 2 ^ 15,
+    READ_MESSAGE_HISTORY = 2 ^ 16,
+    MENTION_EVERYONE = 2 ^ 17,
+    USE_EXTERNAL_EMOJIS = 2 ^ 18,
+    VIEW_GUILD_INSIGHTS = 2 ^ 19,
+    CONNECT = 2 ^ 20,
+    SPEAK = 2 ^ 21,
+    MUTE_MEMBERS = 2 ^ 22,
+    DEAFEN_MEMBERS = 2 ^ 23,
+    MOVE_MEMBERS = 2 ^ 24,
+    USE_VAD = 2 ^ 25,
+    CHANGE_NICKNAME = 2 ^ 26,
+    MANAGE_NICKNAMES = 2 ^ 27,
+    MANAGE_ROLES = 2 ^ 28,
+    MANAGE_WEBHOOKS = 2 ^ 29,
+    MANAGE_GUILD_EXPRESSIONS = 2 ^ 30,
+    USE_APPLICATION_COMMANDS = 2 ^ 31,
+    REQUEST_TO_SPEAK = 2 ^ 32,
+    MANAGE_EVENTS = 2 ^ 33,
+    MANAGE_THREADS = 2 ^ 34,
+    CREATE_PUBLIC_THREADS = 2 ^ 35,
+    CREATE_PRIVATE_THREADS = 2 ^ 36,
+    USE_EXTERNAL_STICKERS = 2 ^ 37,
+    SEND_MESSAGES_IN_THREADS = 2 ^ 38,
+    USE_EMBEDDED_ACTIVITIES = 2 ^ 39,
+    MODERATE_MEMBERS = 2 ^ 40,
+    VIEW_CREATOR_MONETIZATION_ANALYTICS = 2 ^ 41,
+    USE_SOUNDBOARD = 2 ^ 42,
+    CREATE_GUILD_EXPRESSIONS = 2 ^ 43,
+    CREATE_EVENTS = 2 ^ 44,
+    USE_EXTERNAL_SOUNDS = 2 ^ 45,
+    SEND_VOICE_MESSAGES = 2 ^ 46,
+    SET_VOICE_CHANNEL_STATUS = 2 ^ 48,
+    SEND_POLLS = 2 ^ 49,
+    USE_EXTERNAL_APPS = 2 ^ 50,
+    PIN_MESSAGES = 2 ^ 51,
+    BYPASS_SLOWMODE = 2 ^ 52
+}
+
+-- Add permission flags (numbers or names) into a decimal string for the API.
+--   disFlip.permissionString("SEND_MESSAGES", disFlip.permissions.VIEW_CHANNEL)
+-- Duplicate flags are counted once (plain "+" would double them).
+function disFlip.permissionString(...)
+    local seen, total = {}, 0
+    for i = 1, select("#", ...) do
+        local p = select(i, ...)
+        if type(p) == "string" and disFlip.permissions[p] then p = disFlip.permissions[p] end
+        p = tonumber(p)
+        if p and not seen[p] then
+            seen[p] = true
+            total = total + p
+        end
+    end
+    return string.format("%.0f", total)
+end
+
+-- Does the permission value (number or decimal string) contain the flag?
+-- ADMINISTRATOR counts as every permission.
+function disFlip.hasPermission(perms, flag)
+    perms = tonumber(perms) or 0
+    if type(flag) == "string" then flag = disFlip.permissions[flag] end
+    if not flag then return false end
+    local admin = disFlip.permissions.ADMINISTRATOR
+    if math.floor(perms / admin) % 2 == 1 then return true end
+    return math.floor(perms / flag) % 2 == 1
+end
+
+-- Permission overwrite entry for createChannel / editChannel.
+--   kind: "role" or "member" (also accepts 0 / 1)
+--   allow, deny: number, name, or table of numbers/names
+function disFlip.permissionOverwrite(id, kind, allow, deny)
+    local function pack(v)
+        if v == nil then return "0" end
+        if type(v) == "table" then return disFlip.permissionString(unpack(v)) end
+        return disFlip.permissionString(v)
+    end
+    local t = kind
+    if kind == "role" then t = 0 elseif kind == "member" or kind == "user" then t = 1 end
+    return { id = tostring(id), type = t, allow = pack(allow), deny = pack(deny) }
+end
+
+function disFlip.mentionUser(id) return "<@" .. tostring(id) .. ">" end
+function disFlip.mentionRole(id) return "<@&" .. tostring(id) .. ">" end
+function disFlip.mentionChannel(id) return "<#" .. tostring(id) .. ">" end
+
+-- Discord timestamp markdown. style: t T d D f F R (default f)
+function disFlip.timestampTag(ts, style)
+    return "<t:" .. string.format("%.0f", ts) .. ":" .. (style or "f") .. ">"
+end
+
+-- Custom emoji markdown for message content: <:name:id> (or <a:name:id>)
+function disFlip.emojiTag(name, id, animated)
+    return "<" .. (animated and "a" or "") .. ":" .. name .. ":" .. tostring(id) .. ">"
+end
+
+local function isoTime(ts)
+    return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
+end
+
+disFlip.isoTime = isoTime
+
+-- Colour as a number: disFlip.color(255, 0, 0), disFlip.color("#ff0000"), disFlip.color(0xff0000)
+function disFlip.color(r, g, b)
+    if g == nil then
+        if type(r) == "string" then
+            local hex = r:gsub("^#", ""):gsub("^0[xX]", "")
+            return tonumber(hex, 16) or 0
+        end
+        return tonumber(r) or 0
+    end
+    return math.floor(r) * 65536 + math.floor(g) * 256 + math.floor(b)
+end
+
+----------------------------------------------------------------------
+-- Embed builder
+--   local e = disFlip.embed():setTitle("Hi"):addField("a", "b", true)
+-- The builder is the embed table itself, it can be passed anywhere an embed
+-- is accepted (sendMessage, payload.embeds = { e1, e2 }). formatEmbed stays.
+----------------------------------------------------------------------
+
+local EMBED_LIMITS = { title = 256, description = 4096, footer = 2048, author = 256, fieldName = 256, fieldValue = 1024, fields = 25, total = 6000 }
+disFlip.embedLimits = EMBED_LIMITS
+
+local function clip(s, max)
+    s = tostring(s)
+    -- count characters, not bytes: never cut a UTF-8 sequence in half
+    local len = #s
+    local chars, i = 0, 1
+    while i <= len do
+        chars = chars + 1
+        if chars > max then
+            return s:sub(1, i - 1)
+        end
+        local b = s:byte(i)
+        i = i + (b >= 240 and 4 or b >= 224 and 3 or b >= 192 and 2 or 1)
+    end
+    return s
+end
+
+local EmbedMT = {}
+EmbedMT.__index = EmbedMT
+EmbedMT.__jsontype = "object"
+
+function EmbedMT:setTitle(t) self.title = clip(t, EMBED_LIMITS.title); return self end
+function EmbedMT:setDescription(t) self.description = clip(t, EMBED_LIMITS.description); return self end
+function EmbedMT:setUrl(u) self.url = tostring(u); return self end
+function EmbedMT:setColor(c, g, b) self.color = disFlip.color(c, g, b); return self end
+-- ts: unix time in seconds, default now
+function EmbedMT:setTimestamp(ts) self.timestamp = isoTime(ts or os.time()); return self end
+function EmbedMT:setFooter(text, iconUrl)
+    self.footer = { text = clip(text, EMBED_LIMITS.footer), icon_url = iconUrl }
+    return self
+end
+function EmbedMT:setAuthor(name, url, iconUrl)
+    self.author = { name = clip(name, EMBED_LIMITS.author), url = url, icon_url = iconUrl }
+    return self
+end
+function EmbedMT:setThumbnail(url) self.thumbnail = { url = tostring(url) }; return self end
+function EmbedMT:setImage(url) self.image = { url = tostring(url) }; return self end
+function EmbedMT:addField(name, value, inline)
+    self.fields = self.fields or {}
+    if #self.fields >= EMBED_LIMITS.fields then
+        error("an embed can have at most " .. EMBED_LIMITS.fields .. " fields", 2)
+    end
+    self.fields[#self.fields + 1] = {
+        name = clip(name, EMBED_LIMITS.fieldName),
+        value = clip(value, EMBED_LIMITS.fieldValue),
+        inline = inline and true or false
+    }
+    return self
+end
+
+-- Number of characters Discord counts against the 6000 limit
+function EmbedMT:length()
+    local n = 0
+    local function add(s) if s then n = n + #clip(s, 1e9):gsub("[\128-\191]", "") end end
+    add(self.title); add(self.description)
+    if self.footer then add(self.footer.text) end
+    if self.author then add(self.author.name) end
+    for _, f in ipairs(self.fields or {}) do add(f.name); add(f.value) end
+    return n
+end
+
+-- Plain table copy (no methods), e.g. for util.TableToJSON
+function EmbedMT:build()
+    local out = {}
+    for k, v in pairs(self) do out[k] = v end
+    return out
+end
+
+function disFlip.embed(base)
+    local e = setmetatable({}, EmbedMT)
+    if base then for k, v in pairs(base) do e[k] = v end end
+    return e
+end
+
+----------------------------------------------------------------------
+-- Message payloads
+----------------------------------------------------------------------
+
+-- Allowed mentions applied to every message that has none of its own.
+-- Example: disFlip.defaultAllowedMentions = disFlip.allowedMentions({ parse = {} })
+disFlip.defaultAllowedMentions = nil
+
+-- allowed_mentions object: { parse = {"users","roles","everyone"}, users = {ids}, roles = {ids}, replied_user = bool }
+function disFlip.allowedMentions(t)
+    t = t or {}
+    local out = {}
+    out.parse = json.array(t.parse or {})
+    if t.users then out.users = json.array(t.users) end
+    if t.roles then out.roles = json.array(t.roles) end
+    if t.replied_user ~= nil then out.replied_user = t.replied_user end
+    return out
+end
+
+-- No mention in the message pings anybody.
+disFlip.noMentions = disFlip.allowedMentions({})
+
+-- Accepts a string or a payload table: { content, embeds | embed, components,
+-- allowed_mentions, message_reference, tts, flags, sticker_ids, ... }
+local function toPayload(p)
+    if p == nil then p = {} end
+    if type(p) == "string" or type(p) == "number" then p = { content = tostring(p) } end
+    local out = copy(p)
+    if out.embed ~= nil then
+        out.embeds = out.embeds or { out.embed }
+        out.embed = nil
+    end
+    if out.allowed_mentions == nil and disFlip.defaultAllowedMentions then
+        out.allowed_mentions = disFlip.defaultAllowedMentions
+    end
+    return out
+end
+
+disFlip._toPayload = toPayload
+
+-- Optional-argument helper: (reason?, callback?)
+local function reasonCb(a, b)
+    if type(a) == "function" then return nil, a end
+    return a, b
+end
+
+local function id(x) return tostring(x) end
+
+local function path(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    return "/" .. table.concat(parts, "/")
+end
+
+local function simple(label, token, method, p, body, callback, extra)
+    call(token, method, p, body, chain(label, callback), extra)
+end
+
+----------------------------------------------------------------------
+-- Messages
+----------------------------------------------------------------------
+
+-- Full payload version of sendMessage. payload: string or table (see toPayload).
+function disFlip.sendMessageEx(token, channel, payload, callback)
+    simple("Send message", token, "POST", path("channels", channel, "messages"), toPayload(payload), callback)
+end
+
+-- Reply to a message (message_reference). Set payload.mention_author = false to
+-- stop the reply from pinging the author. The reply is sent even if the
+-- original message was deleted meanwhile.
+function disFlip.replyMessage(token, channel, message, payload, callback)
+    local p = toPayload(payload)
+    p.message_reference = { message_id = id(message), channel_id = id(channel), fail_if_not_exists = false }
+    if p.mention_author == false and p.allowed_mentions == nil then
+        p.allowed_mentions = disFlip.allowedMentions({ parse = { "users", "roles", "everyone" }, replied_user = false })
+    end
+    p.mention_author = nil
+    simple("Reply", token, "POST", path("channels", channel, "messages"), p, callback)
+end
+
+function disFlip.getMessage(token, channel, message, callback)
+    simple("Get message", token, "GET", path("channels", channel, "messages", message), nil, callback)
+end
+
+-- opts: { limit = 1..100, before = id, after = id, around = id } (or just a limit number)
+function disFlip.getMessages(token, channel, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    if type(opts) == "number" then opts = { limit = opts } end
+    opts = opts or {}
+    local q = { limit = opts.limit or 50, before = opts.before, after = opts.after, around = opts.around }
+    simple("Get messages", token, "GET", path("channels", channel, "messages"), nil, callback, { query = q })
+end
+
+-- payload: string or table. Only the fields that are present are changed.
+-- Pass flags = 4 to suppress embeds, components = {} to remove components.
+function disFlip.editMessage(token, channel, message, payload, callback)
+    local p = toPayload(payload)
+    simple("Edit message", token, "PATCH", path("channels", channel, "messages", message), p, callback)
+end
+
+function disFlip.deleteMessage(token, channel, message, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Delete message", token, "DELETE", path("channels", channel, "messages", message), nil, callback, { reason = reason })
+end
+
+-- Delete many messages. Ids are de-duplicated, messages older than two weeks
+-- (which the API refuses) are skipped, and more than 100 ids are split into
+-- several requests. callback(success, { deleted = n, skipped = { ids } }, status)
+function disFlip.bulkDelete(token, channel, ids, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    local seen, list, skipped = {}, {}, {}
+    local limit = os.time() - 14 * 86400 + 60
+    for _, mid in ipairs(ids or {}) do
+        mid = tostring(mid)
+        if not seen[mid] then
+            seen[mid] = true
+            local ts = disFlip.snowflakeToTimestamp(mid)
+            if ts and ts < limit then skipped[#skipped + 1] = mid else list[#list + 1] = mid end
+        end
+    end
+
+    local result = { deleted = 0, skipped = skipped }
+    local function finish(ok, status, data)
+        if callback then
+            if not ok then data = data or {}; data.deleted = result.deleted; data.skipped = skipped; callback(false, data, status)
+            else callback(true, result, status) end
+        end
+    end
+
+    if #list == 0 then return finish(true, 204) end
+    if #list == 1 then
+        return disFlip.deleteMessage(token, channel, list[1], reason, function(ok, data, status)
+            if ok then result.deleted = 1 end
+            finish(ok, status, data)
+        end)
+    end
+
+    local i = 1
+    local function nextBatch()
+        local batch = {}
+        for j = i, math.min(i + 99, #list) do batch[#batch + 1] = list[j] end
+        i = i + #batch
+        if #batch == 1 then
+            -- a lonely last id: bulk-delete needs at least two
+            disFlip.deleteMessage(token, channel, batch[1], reason, function(ok, data, status)
+                if ok then result.deleted = result.deleted + 1 end
+                finish(ok, status, data)
+            end)
+            return
+        end
+        call(token, "POST", path("channels", channel, "messages", "bulk-delete"), { messages = batch }, function(ok, data, status)
+            if not ok then return finish(false, status, data) end
+            result.deleted = result.deleted + #batch
+            if i > #list then finish(true, status) else nextBatch() end
+        end, { reason = reason })
+    end
+    nextBatch()
+end
+
+function disFlip.crosspostMessage(token, channel, message, callback)
+    simple("Crosspost", token, "POST", path("channels", channel, "messages", message, "crosspost"), nil, callback)
+end
+
+----------------------------------------------------------------------
+-- Reactions, pins, typing
+----------------------------------------------------------------------
+
+-- emoji: a unicode emoji ("👍") or "name:id" for custom emoji
+function disFlip.addReaction(token, channel, message, emoji, callback)
+    simple("Add reaction", token, "PUT",
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), "@me"), nil, callback)
+end
+
+-- Remove the bot's own reaction
+function disFlip.removeReaction(token, channel, message, emoji, callback)
+    simple("Remove reaction", token, "DELETE",
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), "@me"), nil, callback)
+end
+
+function disFlip.removeUserReaction(token, channel, message, emoji, user, callback)
+    simple("Remove user reaction", token, "DELETE",
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), user), nil, callback)
+end
+
+function disFlip.removeAllReactions(token, channel, message, emoji, callback)
+    if type(emoji) == "function" then callback, emoji = emoji, nil end
+    local p = path("channels", channel, "messages", message, "reactions")
+    if emoji then p = p .. "/" .. disFlip.urlEncode(emoji) end
+    simple("Remove reactions", token, "DELETE", p, nil, callback)
+end
+
+-- Users that reacted: opts { limit, after }
+function disFlip.getReactions(token, channel, message, emoji, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get reactions", token, "GET",
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji)), nil, callback,
+        { query = { limit = opts.limit, after = opts.after } })
+end
+
+function disFlip.pinMessage(token, channel, message, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Pin message", token, "PUT", path("channels", channel, "messages", "pins", message), nil, callback, { reason = reason })
+end
+
+function disFlip.unpinMessage(token, channel, message, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Unpin message", token, "DELETE", path("channels", channel, "messages", "pins", message), nil, callback, { reason = reason })
+end
+
+-- opts { limit = 1..50, before = ISO8601 timestamp }
+function disFlip.getPins(token, channel, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get pins", token, "GET", path("channels", channel, "messages", "pins"), nil, callback,
+        { query = { limit = opts.limit, before = opts.before } })
+end
+
+-- Shows "<bot> is typing..." for about 10 seconds
+function disFlip.triggerTyping(token, channel, callback)
+    simple("Typing", token, "POST", path("channels", channel, "typing"), nil, callback)
+end
+
+----------------------------------------------------------------------
+-- Guilds, channels, members
+----------------------------------------------------------------------
+
+function disFlip.getChannel(token, channel, callback)
+    simple("Get channel", token, "GET", path("channels", channel), nil, callback)
+end
+
+function disFlip.getGuild(token, guild, withCounts, callback)
+    if type(withCounts) == "function" then callback, withCounts = withCounts, nil end
+    simple("Get guild", token, "GET", path("guilds", guild), nil, callback,
+        { query = { with_counts = withCounts and true or nil } })
+end
+
+function disFlip.getGuildChannels(token, guild, callback)
+    simple("Get guild channels", token, "GET", path("guilds", guild, "channels"), nil, callback)
+end
+
+function disFlip.getGuildRoles(token, guild, callback)
+    simple("Get guild roles", token, "GET", path("guilds", guild, "roles"), nil, callback)
+end
+
+function disFlip.getMember(token, guild, user, callback)
+    simple("Get member", token, "GET", path("guilds", guild, "members", user), nil, callback)
+end
+
+function disFlip.searchMembers(token, guild, query, limit, callback)
+    if type(limit) == "function" then callback, limit = limit, nil end
+    simple("Search members", token, "GET", path("guilds", guild, "members", "search"), nil, callback,
+        { query = { query = query, limit = limit or 10 } })
+end
+
+-- Generic member edit (nick, roles, mute, deaf, channel_id, communication_disabled_until)
+function disFlip.editMember(token, guild, user, data, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Edit member", token, "PATCH", path("guilds", guild, "members", user), data, callback, { reason = reason })
+end
+
+-- nick = nil resets the nickname
+function disFlip.setNickname(token, guild, user, nick, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    disFlip.editMember(token, guild, user, { nick = nick == nil and NULL or tostring(nick) }, reason, callback)
+end
+
+function disFlip.addRole(token, guild, user, role, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Add role", token, "PUT", path("guilds", guild, "members", user, "roles", role), nil, callback, { reason = reason })
+end
+
+function disFlip.removeRole(token, guild, user, role, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Remove role", token, "DELETE", path("guilds", guild, "members", user, "roles", role), nil, callback, { reason = reason })
+end
+
+function disFlip.kickMember(token, guild, user, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Kick", token, "DELETE", path("guilds", guild, "members", user), nil, callback, { reason = reason })
+end
+
+-- opts: { delete_message_seconds = 0..604800, reason = "..." } (or just a reason string)
+function disFlip.banMember(token, guild, user, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    if type(opts) == "string" then opts = { reason = opts } end
+    opts = opts or {}
+    local body = json.object({})
+    if opts.delete_message_seconds then body.delete_message_seconds = opts.delete_message_seconds end
+    simple("Ban", token, "PUT", path("guilds", guild, "bans", user), body, callback, { reason = opts.reason })
+end
+
+function disFlip.unbanMember(token, guild, user, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Unban", token, "DELETE", path("guilds", guild, "bans", user), nil, callback, { reason = reason })
+end
+
+function disFlip.getBans(token, guild, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get bans", token, "GET", path("guilds", guild, "bans"), nil, callback,
+        { query = { limit = opts.limit, before = opts.before, after = opts.after } })
+end
+
+-- Time a member out for `seconds` (max 28 days). seconds = nil / 0 removes the timeout.
+function disFlip.timeoutMember(token, guild, user, seconds, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    local until_ = NULL
+    if seconds and seconds > 0 then
+        seconds = math.min(seconds, 28 * 86400)
+        until_ = isoTime(os.time() + seconds)
+    end
+    disFlip.editMember(token, guild, user, { communication_disabled_until = until_ }, reason, callback)
+end
+
+-- DM channel with a user. callback(success, channel)
+function disFlip.createDM(token, user, callback)
+    simple("Create DM", token, "POST", "/users/@me/channels", { recipient_id = id(user) }, callback)
+end
+
+-- Open a DM and send a message to it. payload: string or table.
+function disFlip.sendDM(token, user, payload, callback)
+    disFlip.createDM(token, user, function(ok, data, status, headers)
+        if not ok or not data.id then
+            if callback then callback(false, data, status, headers) end
+            return
+        end
+        disFlip.sendMessageEx(token, data.id, payload, callback)
+    end)
+end
+
+-- Create a channel of any type. opts: name, type (see disFlip.channelTypes),
+-- parent_id, topic, nsfw, bitrate, user_limit, position, rate_limit_per_user,
+-- permission_overwrites, available_tags, ...
+function disFlip.createChannelEx(token, guild, opts, callback)
+    local body = copy(opts)
+    body.name = tostring(body.name)
+    body.type = body.type or 0
+    if body.parent_id ~= nil then body.parent_id = tostring(body.parent_id) end
+    local reason = body.reason
+    body.reason = nil
+    simple("Create channel", token, "POST", path("guilds", guild, "channels"), body, callback, { reason = reason })
+end
+
+function disFlip.createVoiceChannel(token, guild, name, category, callback)
+    disFlip.createChannelEx(token, guild, { name = name, type = disFlip.channelTypes.GUILD_VOICE, parent_id = category }, callback)
+end
+
+function disFlip.createCategory(token, guild, name, callback)
+    disFlip.createChannelEx(token, guild, { name = name, type = disFlip.channelTypes.GUILD_CATEGORY }, callback)
+end
+
+function disFlip.createForumChannel(token, guild, name, category, callback)
+    disFlip.createChannelEx(token, guild, { name = name, type = disFlip.channelTypes.GUILD_FORUM, parent_id = category }, callback)
+end
+
+-- Modify a channel (name, topic, parent_id, position, permission_overwrites, archived, locked, ...).
+-- Use disFlip.null to clear a field such as parent_id.
+function disFlip.editChannel(token, channel, data, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    local body = copy(data)
+    if body.parent_id ~= nil and body.parent_id ~= NULL then body.parent_id = tostring(body.parent_id) end
+    simple("Edit channel", token, "PATCH", path("channels", channel), body, callback, { reason = reason })
+end
+
+----------------------------------------------------------------------
+-- Threads
+----------------------------------------------------------------------
+
+-- Thread that is not attached to a message. opts: name, auto_archive_duration
+-- (60, 1440, 4320, 10080), type (default PUBLIC_THREAD), invitable, rate_limit_per_user
+function disFlip.startThread(token, channel, opts, callback)
+    local body = copy(opts)
+    body.name = tostring(body.name)
+    body.type = body.type or disFlip.channelTypes.PUBLIC_THREAD
+    local reason = body.reason
+    body.reason = nil
+    simple("Start thread", token, "POST", path("channels", channel, "threads"), body, callback, { reason = reason })
+end
+
+function disFlip.startThreadFromMessage(token, channel, message, opts, callback)
+    if type(opts) == "string" then opts = { name = opts } end
+    local body = copy(opts)
+    body.name = tostring(body.name)
+    local reason = body.reason
+    body.reason = nil
+    simple("Start thread", token, "POST", path("channels", channel, "messages", message, "threads"), body, callback, { reason = reason })
+end
+
+-- Post in a forum / media channel. opts: name, message (string or payload),
+-- auto_archive_duration, rate_limit_per_user, applied_tags = { tag ids }
+function disFlip.createForumPost(token, channel, opts, callback)
+    local body = copy(opts)
+    body.name = tostring(body.name)
+    body.message = toPayload(body.message)
+    local reason = body.reason
+    body.reason = nil
+    simple("Create forum post", token, "POST", path("channels", channel, "threads"), body, callback, { reason = reason })
+end
+
+function disFlip.joinThread(token, thread, callback)
+    simple("Join thread", token, "PUT", path("channels", thread, "thread-members", "@me"), nil, callback)
+end
+
+function disFlip.leaveThread(token, thread, callback)
+    simple("Leave thread", token, "DELETE", path("channels", thread, "thread-members", "@me"), nil, callback)
+end
+
+function disFlip.addThreadMember(token, thread, user, callback)
+    simple("Add thread member", token, "PUT", path("channels", thread, "thread-members", user), nil, callback)
+end
+
+function disFlip.removeThreadMember(token, thread, user, callback)
+    simple("Remove thread member", token, "DELETE", path("channels", thread, "thread-members", user), nil, callback)
+end
+
+function disFlip.getThreadMembers(token, thread, callback)
+    simple("Get thread members", token, "GET", path("channels", thread, "thread-members"), nil, callback)
+end
+
+function disFlip.getActiveThreads(token, guild, callback)
+    simple("Get active threads", token, "GET", path("guilds", guild, "threads", "active"), nil, callback)
+end
+
+-- kind: "public" or "private"; opts { before = ISO8601, limit }
+function disFlip.getArchivedThreads(token, channel, kind, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get archived threads", token, "GET", path("channels", channel, "threads", "archived", kind or "public"), nil, callback,
+        { query = { before = opts.before, limit = opts.limit } })
+end
+
+function disFlip.archiveThread(token, thread, locked, callback)
+    if type(locked) == "function" then callback, locked = locked, nil end
+    disFlip.editChannel(token, thread, { archived = true, locked = locked and true or nil }, callback)
+end
+
+----------------------------------------------------------------------
+-- Webhooks. Execution needs no bot token, only the webhook id + token.
+----------------------------------------------------------------------
+
+function disFlip.createWebhook(token, channel, name, avatar, callback)
+    if type(avatar) == "function" then callback, avatar = avatar, nil end
+    simple("Create webhook", token, "POST", path("channels", channel, "webhooks"),
+        { name = tostring(name), avatar = avatar }, callback)
+end
+
+function disFlip.getChannelWebhooks(token, channel, callback)
+    simple("Get webhooks", token, "GET", path("channels", channel, "webhooks"), nil, callback)
+end
+
+function disFlip.deleteWebhook(token, webhook, callback)
+    simple("Delete webhook", token, "DELETE", path("webhooks", webhook), nil, callback)
+end
+
+-- Webhook payload extras: username, avatar_url, tts, thread_name (forum). Options:
+--   opts.wait = true       answer with the created message instead of 204
+--   opts.thread_id = "..." post into this thread
+function disFlip.executeWebhook(webhook, webhookToken, payload, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Execute webhook", nil, "POST", path("webhooks", webhook, webhookToken), toPayload(payload), callback,
+        { noAuth = true, noGlobal = true, query = { wait = opts.wait and true or nil, thread_id = opts.thread_id } })
+end
+
+function disFlip.editWebhookMessage(webhook, webhookToken, message, payload, callback)
+    simple("Edit webhook message", nil, "PATCH", path("webhooks", webhook, webhookToken, "messages", message), toPayload(payload), callback,
+        { noAuth = true, noGlobal = true })
+end
+
+function disFlip.deleteWebhookMessage(webhook, webhookToken, message, callback)
+    simple("Delete webhook message", nil, "DELETE", path("webhooks", webhook, webhookToken, "messages", message), nil, callback,
+        { noAuth = true, noGlobal = true })
+end
+
 -- Gateways and etc.
 
 disFlip.op = {
