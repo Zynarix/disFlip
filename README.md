@@ -2,157 +2,438 @@
 
 ## Overview
 
-`disFlip` is a Lua library for interacting with the Discord API and Gateway via REST and WebSocket connections.
-It supports sending messages, managing channels, reading messages, awaiting new messages, and retrieving guild members.
+`disFlip` is a Lua library for Garry's Mod that talks to the Discord API v10 over REST (`reqwest`) and the Gateway (`gwsockets`).
+It can send and manage messages, channels, threads, members and webhooks, react to Gateway events, register **slash commands** and answer **interactions** (buttons, select menus, modals).
 The `dsBot` wrapper makes bot creation and event handling simpler.
+
+It is a library, not a ready-made bot: you write the bot, disFlip gives you the Discord side.
+
+* [Installation](#-installation)
+* [Quick start](#-quick-start)
+* [Conventions](#-conventions-callbacks-ids-errors)
+* [Library `lib.lua`](#-library-liblua)
+* [Bot wrapper `bot.lua`](#-bot-wrapper-botlua)
+* [Tests](#-tests)
+
+---
+
+## 📦 Installation
+
+1. Install the binary modules [`gmsv_reqwest`](https://github.com/WilliamVenner/gmsv_reqwest) and [`gmsv_gwsockets`](https://github.com/FredyH/GWSockets) into `garrysmod/lua/bin/`.
+2. Put `lib.lua` and `bot.lua` into `garrysmod/lua/autorun/server/`. (Garry's Mod loads `bot.lua` before `lib.lua`; `bot.lua` only uses `disFlip` inside functions, so the order does not matter.)
+3. Create your bot in the [Discord Developer Portal](https://discord.com/developers/applications). For message content (`MESSAGE_CONTENT`) and member lists (`GUILD_MEMBERS`) enable the matching **privileged intents** on the *Bot* page.
+
+If `gwsockets` is missing, the REST half of the library still works; Gateway features are disabled with a console message.
+
+---
+
+## 🚀 Quick start
+
+```lua
+local bot = dsBot("TOKEN")          -- no guild needed, works in any number of guilds
+
+bot:initWss(disFlip.intents.GUILDS + disFlip.intents.GUILD_MESSAGES + disFlip.intents.MESSAGE_CONTENT,
+            { syncCommands = true })   -- register slash commands once the bot is ready
+
+bot:SlashCommand("echo", "Repeat a text", {
+    disFlip.option("string", "text", "What to say", { required = true })
+}, function(ctx)
+    ctx:Reply(ctx:GetOption("text"))
+end)
+
+bot:AddHook("MESSAGE_CREATE", function(msg)
+    if msg.content == "!ping" then bot:Reply(msg.channel_id, msg.id, "pong") end
+end)
+```
+
+---
+
+## 🧭 Conventions: callbacks, ids, errors
+
+**Callbacks.** Every REST function takes an *optional* last argument
+
+```lua
+callback(success: boolean, data: table, status: number, headers: table)
+```
+
+* `success` - `true` for HTTP 2xx.
+* `data` - decoded JSON (an empty table for `204 No Content`). On failure it is the error body, e.g. `{ code = 50013, message = "Missing Permissions" }`. If the request could not be sent at all, `status` is `0` and `data.error` holds the reason.
+* Calls written for older versions (without callback) work exactly as before.
+
+**IDs are strings.** Lua numbers are doubles and cannot hold a snowflake. Always pass and store IDs as strings (`"175928847299117063"`). The library never converts them.
+
+**Reasons.** Functions that map to audit-log actions accept an optional `reason` before the callback: `disFlip.kickMember(token, guild, user, "spamming", cb)`.
+
+**Tokens.** `"TOKEN"` and `"Bot TOKEN"` are both accepted everywhere.
+
+**Debug output.** `disFlip.debug = false` by default (quiet). Successful calls print nothing (the old versions printed `Message sent! HTTP 200` and the whole response body). Set `disFlip.debug = true` to log every request, response status, rate-limit wait and Gateway event. A failed request is *always* printed if it has no callback that could receive the error; give it a callback and the failure is yours to handle.
+
+**Errors in your code.** Exceptions in your callbacks, hooks and command handlers are caught and reported with `ErrorNoHalt`, so one broken handler cannot stop the Gateway or the request queue.
+
+**Rate limits.** Handled for you, see [Request layer](#request-layer).
+
+**JSON quirks.** `util.TableToJSON` drops `nil` fields, turns `{}` into `[]` and has no `null`. The library encodes request bodies with its own encoder: use `disFlip.null` for JSON `null`, `disFlip.json.object({})` for an empty object and `disFlip.json.array({})` for an empty array.
 
 ---
 
 ## 📦 Library: `lib.lua`
 
-### Constants
-
-* **`userAgent`** - Custom User-Agent for requests.
-* **`api`** - Discord REST API base URL.
-* **`wss`** - Discord Gateway URL.
-
----
-
-### Main Table
-
 ```lua
 _G.disFlip = {}
 ```
 
-### Functions
+### Request layer
+
+#### `disFlip.request(token, opts, callback)`
+
+The one function all helpers use. Use it for endpoints the library has no helper for.
+
+```lua
+disFlip.request(token, {
+    method = "POST",
+    path = "/channels/123/messages",   -- below /api/v10
+    query = { wait = true },           -- optional, becomes ?wait=true
+    body = { content = "hi" },         -- table (JSON) or string
+    reason = "audit log text",         -- optional X-Audit-Log-Reason
+}, function(success, data, status, headers) end)
+```
+
+* **Rate limits.** Requests are queued per route and per resource (channel / guild / webhook). The `X-RateLimit-*` headers are used to wait until a bucket resets *before* hitting it. On `429` the request waits `Retry-After` and is repeated (up to `disFlip.maxRetries`, default 5, then the 429 is reported). A global `429` pauses every request. Independently of 429s the queue keeps your bot below 45 requests per second.
+* Requests of one bucket are sent in order.
+* `disFlip.queueSize()` returns how many requests are waiting.
+* `blocking = true` is passed to `reqwest` only for requests that can be sent immediately (used internally by the legacy functions that return values).
+
+### Legacy functions (unchanged)
 
 #### `disFlip.auth(token, callback)`
 
-Authenticate a bot/user token.
-
 ```lua
-disFlip.auth(token, function(success, data) end)
+disFlip.auth(token, function(success, data, status) end)
 ```
 
-* **token** - Discord bot/user token.
-* **callback** - `(success: boolean, data: table)`
-* Fetches the `/users/@me` endpoint.
+Fetches `/users/@me`. `data.error` is filled on failure.
 
----
-
-#### `disFlip.sendMessage(token, channel, msg, embed)`
-
-Send a message to a channel.
+#### `disFlip.sendMessage(token, channel, msg, embed, callback)`
 
 ```lua
 disFlip.sendMessage(token, channelId, "Hello", embedTable)
+disFlip.sendMessage(token, channelId, "Hello", { embed1, embed2 })   -- several embeds
 ```
 
-* **channel** - Channel ID (string).
-* **msg** - Text content (string).
-* **embed** - Optional embed table.
-
----
+* **embed** - an embed table, a builder (see below) or an array of up to 10 of them.
 
 #### `disFlip.formatEmbed(title, desc, color, footer)`
 
-Create a Discord embed object.
+Returns a table with `title`, `description`, `color`, `footer` and `timestamp` (now). Unchanged; for more options use the [embed builder](#embeds).
 
-```lua
-local embed = disFlip.formatEmbed("Title", "Description", 0xFF0000, "Footer")
-```
+#### `disFlip.createChannel(token, guild, name, category, access, callback)`
 
-* Returns a table with `title`, `description`, `color`, `footer`, and `timestamp`.
+Text channel. `category` (optional) is the parent category id, `access` optional permission overwrites (see `disFlip.permissionOverwrite`). Without a category no `parent_id` is sent (older versions sent the string `"nil"`).
 
----
-
-#### `disFlip.createChannel(token, guild, name, category, access)`
-
-Create a text channel.
-
-```lua
-disFlip.createChannel(token, guildId, "channel-name", categoryId, accessTable)
-```
-
-* **category** - Optional parent category ID.
-* **access** - Optional permission overwrites.
-
----
-
-#### `disFlip.deleteChannel(token, channel)`
-
-Delete a channel.
-
-```lua
-disFlip.deleteChannel(token, channelId)
-```
-
----
+#### `disFlip.deleteChannel(token, channel, callback)`
 
 #### `disFlip.msgRead(token, channel, callback)`
-
-Read messages from a channel.
 
 ```lua
 local messages = disFlip.msgRead(token, channelId, function(msgs) end)
 ```
 
-* Returns up to 50 messages.
-* **callback** - `(messages: table)`.
-
----
+Up to 50 messages. Returns them and also passes them to `callback(messages)` (the old callback style, not `success, data`). For the new style use `disFlip.getMessages`.
 
 #### `disFlip.awaitMsg(token, channel, callback)`
 
-Wait for a new message in a channel.
+> ⚠ Legacy: it polls the REST API once per second. Prefer `bot:WaitFor("MESSAGE_CREATE", ...)`.
 
-##### ⚠ Warning! It's a legacy function, you shouldn't use it
-```lua
-disFlip.awaitMsg(token, channelId, function(newMessages) end)
-```
-
-* Uses a coroutine and timer to detect new messages.
-
----
+Calls `callback(newMessages)` once when new messages appear and stops. It now asks only for messages *after* the newest one (`?after=`) and returns the timer name, so you can cancel it with `timer.Remove(name)`.
 
 #### `disFlip.getGuildMembers(token, guild, callback)`
 
-Get members and roles from a guild.
-
 ```lua
 disFlip.getGuildMembers(token, guildId, function(members) end)
+-- members[userId] = { username = "alice", roles = { "Admin", "Member" } }
 ```
 
-* Returns a table:
+Now **paginated**: it fetches members 1000 per page (`?limit=1000&after=<last id>`) until the list is complete, so guilds above 1000 members work. `username` is `name#1234` only for accounts that still have a discriminator, others are just `name` (the old `#0` suffix is gone). Needs the `GUILD_MEMBERS` privileged intent.
+
+For the raw list: `disFlip.listGuildMembers(token, guild, { limit = 1000, after = id, single = false }, function(success, members, status) end)`.
+
+### Messages
+
+| Function | Purpose |
+| --- | --- |
+| `sendMessageEx(token, channel, payload, cb)` | Send a string or a payload table (`content`, `embeds` or `embed`, `components`, `allowed_mentions`, `tts`, `flags`, ...) |
+| `replyMessage(token, channel, message, payload, cb)` | Reply with `message_reference`. `mention_author = false` stops the reply ping. Works even if the original was deleted. |
+| `getMessage(token, channel, message, cb)` | One message |
+| `getMessages(token, channel, { limit, before, after, around }, cb)` | Up to 100 messages |
+| `editMessage(token, channel, message, payload, cb)` | Edit (only given fields change; `components = {}` removes components; `flags = 4` suppresses embeds) |
+| `deleteMessage(token, channel, message, reason?, cb)` | Delete one |
+| `bulkDelete(token, channel, ids, reason?, cb)` | Delete many. Removes duplicates, skips messages older than 14 days, splits into batches of 100. `cb(success, { deleted = n, skipped = {ids} }, status)` |
+| `crosspostMessage(token, channel, message, cb)` | Publish from an announcement channel |
+| `addReaction(token, channel, message, emoji, cb)` | `emoji` is a unicode emoji or `"name:id"` for custom emoji (URL-encoded for you) |
+| `removeReaction`, `removeUserReaction(..., emoji, user, cb)`, `removeAllReactions(..., emoji?, cb)`, `getReactions` | |
+| `pinMessage`, `unpinMessage`, `getPins(token, channel, { limit, before }, cb)` | Pins (uses the `/messages/pins` endpoints) |
+| `triggerTyping(token, channel, cb)` | "Bot is typing..." for ~10 s |
 
 ```lua
-members[userId] = {
-    username = "User#1234",
-    roles = {"Admin", "Member"}
-}
+disFlip.replyMessage(token, channelId, messageId, {
+    content = "Got it",
+    mention_author = false,
+    allowed_mentions = disFlip.allowedMentions({ parse = {} }),   -- nobody gets pinged
+})
 ```
 
----
+**Allowed mentions.** `disFlip.allowedMentions({ parse = {"users"}, users = {ids}, roles = {ids}, replied_user = bool })` builds the object. `disFlip.noMentions` pings nobody. Set `disFlip.defaultAllowedMentions = disFlip.noMentions` to apply it to every message built through the payload helpers (`sendMessageEx`, `replyMessage`, `editMessage`, interaction responses, webhooks) that has no `allowed_mentions` of its own. Recommended whenever you echo user text.
 
-### Gateway Helpers
+### Guilds, channels and members
 
-#### `disFlip.startGateway(token, intents)`
+| Function | Purpose |
+| --- | --- |
+| `getChannel(token, channel, cb)`, `getGuild(token, guild, withCounts?, cb)`, `getGuildChannels`, `getGuildRoles` | Read |
+| `getMember(token, guild, user, cb)`, `searchMembers(token, guild, query, limit?, cb)` | Members |
+| `editMember(token, guild, user, data, reason?, cb)`, `setNickname(token, guild, user, nick, reason?, cb)` | `nick = nil` resets |
+| `addRole`, `removeRole(token, guild, user, role, reason?, cb)` | Roles |
+| `kickMember(token, guild, user, reason?, cb)` | Kick |
+| `banMember(token, guild, user, { delete_message_seconds = 0..604800, reason = "" }, cb)`, `unbanMember`, `getBans` | Ban |
+| `timeoutMember(token, guild, user, seconds, reason?, cb)` | Timeout (max 28 days, `nil`/`0` removes it) |
+| `createDM(token, user, cb)`, `sendDM(token, user, payload, cb)` | Direct messages |
+| `createChannelEx(token, guild, opts, cb)` | Any type: `{ name, type, parent_id, topic, nsfw, bitrate, user_limit, position, permission_overwrites, ... }` |
+| `createVoiceChannel`, `createCategory`, `createForumChannel` | Shortcuts |
+| `editChannel(token, channel, data, reason?, cb)` | Modify (`disFlip.null` clears a field such as `parent_id`) |
 
-Start a WebSocket connection to Discord Gateway.
+`disFlip.channelTypes` has `GUILD_TEXT`, `GUILD_VOICE`, `GUILD_CATEGORY`, `GUILD_ANNOUNCEMENT`, `PUBLIC_THREAD`, `PRIVATE_THREAD`, `GUILD_STAGE_VOICE`, `GUILD_FORUM`, `GUILD_MEDIA`, ...
 
 ```lua
-local con = disFlip.startGateway(token, intents)
+disFlip.createChannelEx(token, guild, {
+    name = "staff", type = disFlip.channelTypes.GUILD_TEXT, parent_id = "123",
+    permission_overwrites = {
+        disFlip.permissionOverwrite(guild, "role", nil, "VIEW_CHANNEL"),          -- @everyone: deny view
+        disFlip.permissionOverwrite("456", "role", { "VIEW_CHANNEL", "SEND_MESSAGES" }),
+    }
+}, function(ok, channel) print(ok and channel.id) end)
 ```
 
-* **intents** - bitwise intents mask (see below).
-* Returns a WebSocket connection object.
+### Threads
 
----
+| Function | Purpose |
+| --- | --- |
+| `startThread(token, channel, { name, auto_archive_duration, type, invitable }, cb)` | Thread without a message (default public) |
+| `startThreadFromMessage(token, channel, message, name or opts, cb)` | Thread from a message |
+| `createForumPost(token, channel, { name, message = "text or payload", applied_tags = {...} }, cb)` | Post in a forum / media channel |
+| `joinThread`, `leaveThread`, `addThreadMember`, `removeThreadMember`, `getThreadMembers` | Members |
+| `getActiveThreads(token, guild, cb)`, `getArchivedThreads(token, channel, "public"/"private", { before, limit }, cb)` | Lists |
+| `archiveThread(token, thread, locked?, cb)` | Archive |
+
+### Webhooks
+
+```lua
+disFlip.createWebhook(token, channel, "Relay", nil, function(ok, hook)
+    -- hook.id and hook.token
+    disFlip.executeWebhook(hook.id, hook.token, { content = "Hello", username = "Server" }, { wait = true })
+end)
+```
+
+`executeWebhook(webhookId, webhookToken, payload, { wait, thread_id }, cb)` needs no bot token. Also `editWebhookMessage`, `deleteWebhookMessage`, `getChannelWebhooks`, `deleteWebhook`.
+
+### Embeds
+
+```lua
+local e = disFlip.embed()
+    :setTitle("Server status"):setDescription("All good")
+    :setColor(disFlip.color("#43b581")):setUrl("https://example.com")
+    :setAuthor("Bot", "https://example.com", "https://example.com/a.png")
+    :setThumbnail("https://example.com/t.png"):setImage("https://example.com/i.png")
+    :addField("Players", "12/64", true):addField("Map", "gm_construct", true)
+    :setFooter("disFlip", "https://example.com/f.png"):setTimestamp()   -- now
+
+disFlip.sendMessage(token, channel, nil, { e, disFlip.formatEmbed("Second", "embed", 0xFF0000, "footer") })
+```
+
+The builder *is* the embed table, pass it anywhere an embed is accepted. Texts are cut to Discord's limits (title 256, description 4096, field name 256, field value 1024, footer 2048, author 256; characters, not bytes). More than 25 fields raises an error. `e:length()` returns the character count Discord counts against its 6000 limit (all embeds of one message together), `e:build()` a plain table copy.
+
+### Utilities
+
+```lua
+disFlip.mentionUser("1")      --> "<@1>"
+disFlip.mentionRole("2")      --> "<@&2>"
+disFlip.mentionChannel("3")   --> "<#3>"
+disFlip.timestampTag(os.time(), "R")   --> "<t:1700000000:R>"   (t T d D f F R)
+disFlip.emojiTag("party", "123", false)   --> "<:party:123>"
+
+disFlip.snowflakeToTimestamp("175928847299117063")   --> 1462015105.796 (unix seconds)
+disFlip.timestampToSnowflake(os.time() - 3600)       --> "..." (for ?before= / ?after=)
+disFlip.compareSnowflakes(a, b)                      --> -1 / 0 / 1 (exact, strings)
+
+disFlip.color(255, 0, 0) / disFlip.color("#ff0000") / disFlip.color(0xFF0000)
+```
+
+**Permissions.** `disFlip.permissions` has every flag (`SEND_MESSAGES`, `MANAGE_ROLES`, `MODERATE_MEMBERS`, `PIN_MESSAGES`, ...). Values are below 2^53, so they are exact.
+
+```lua
+-- Combine with permissionString, NOT with "+": adding the same flag twice would corrupt the mask.
+local mask = disFlip.permissionString("SEND_MESSAGES", "VIEW_CHANNEL")   --> "3072" (string for the API)
+disFlip.hasPermission(member.permissions, "BAN_MEMBERS")                 --> true/false (ADMINISTRATOR counts as all)
+disFlip.permissionOverwrite(id, "role" | "member", allow, deny)          --> overwrite table
+```
+
+### Interactions
+
+Slash commands arrive through the Gateway as `INTERACTION_CREATE`. The convenient way is [`dsBot`](#slash-commands-and-interactions-with-dsbot); everything is also available directly.
+
+**Defining and registering commands**
+
+```lua
+local cmd = disFlip.slashCommand("ban", "Ban a member", {
+    disFlip.option("string", "reason", "Why"),                                  -- optional
+    disFlip.option("user", "target", "Who", { required = true }),               -- required options are sorted first
+}, { default_member_permissions = disFlip.permissions.BAN_MEMBERS })
+
+disFlip.registerCommands(token, nil, { cmd }, nil, cb)          -- global (can take up to an hour to show up)
+disFlip.registerCommands(token, nil, { cmd }, guildId, cb)      -- one guild (instant, good for testing)
+```
+
+* `registerCommands` **replaces all commands** of that scope (bulk overwrite). `registerCommand`, `getCommands`, `deleteCommand` work on single commands.
+* The application id (second argument) may be `nil`; it is looked up once with `/applications/@me`.
+* `disFlip.option(type, name, description, opts)`: types `string integer number boolean user channel role mentionable attachment subcommand group`; `opts` can hold `required`, `choices` (plain values or `{ name =, value = }`), `min_value`, `max_value`, `min_length`, `max_length`, `channel_types`, `autocomplete`, `options` (for subcommands). Names must be lowercase, at most 32 characters.
+* `disFlip.userCommand(name)` / `disFlip.messageCommand(name)` define right-click menu commands.
+
+**Responding.** Interaction responses need no bot token and are not part of the global rate limit. You have **3 seconds** to respond to an interaction, and 15 minutes for followups after that.
+
+| Function | Callback type |
+| --- | --- |
+| `interactionReply(interaction, payload, ephemeral?, cb)` | message (4) |
+| `interactionDefer(interaction, ephemeral?, cb)` | "thinking..." (5) |
+| `interactionDeferUpdate(interaction, cb)` | components: acknowledge silently (6) |
+| `interactionUpdate(interaction, payload, cb)` | components: edit the message (7) |
+| `interactionAutocomplete(interaction, choices, cb)` | autocomplete choices (8, max 25) |
+| `interactionModal(interaction, modal, cb)` | modal (9) |
+| `interactionEditOriginal`, `interactionDeleteOriginal`, `interactionGetOriginal` | the first response |
+| `interactionFollowup(interaction, payload, ephemeral?, cb)`, `interactionEditFollowup`, `interactionDeleteFollowup` | more messages |
+
+`ephemeral = true` makes the message visible only to the user who triggered the interaction.
+
+**Components.**
+
+```lua
+local row = disFlip.actionRow(
+    disFlip.button("Accept", "SUCCESS", "accept:42"),
+    disFlip.button("Decline", "DANGER", "decline:42"),
+    disFlip.button("Rules", "LINK", "https://example.com/rules")      -- link buttons take a url, send no interaction
+)
+local menu = disFlip.actionRow(disFlip.stringSelect("color", {
+    disFlip.selectOption("Red", "red", "A warm color"), "Blue"         -- plain strings work too
+}, { placeholder = "Pick", max_values = 1 }))
+
+disFlip.sendMessageEx(token, channel, { content = "Choose", components = { row, menu } })
+```
+
+Styles: `PRIMARY SECONDARY SUCCESS DANGER LINK`. Also `userSelect`, `roleSelect`, `mentionableSelect`, `channelSelect(id, { channel_types = {0} })`. An action row holds up to 5 buttons **or** one select; the library raises an error otherwise, as it does for custom ids over 100 characters.
+
+**Modals.**
+
+```lua
+local modal = disFlip.modal("report", "Bug report", {
+    disFlip.textInput("what", "What happened?", "paragraph", { max_length = 500 }),
+    disFlip.textInput("where", "Where?", "short", { required = false }),
+})
+ctx:Modal(modal)                      -- as the first response
+-- on submit: ctx.fields = { what = "...", where = "..." }   (disFlip.modalValues(data))
+```
+
+Text inputs and selects are wrapped in `Label` components automatically (the text you pass is the label). You can also build `disFlip.label(text, component, description)` yourself. A modal holds 1 to 5 components and can only be the first response.
+
+**Context** (`disFlip.newContext(token, interaction)`, created for you by the router):
+
+| Field / method | |
+| --- | --- |
+| `ctx.user`, `ctx.member`, `ctx.guild_id`, `ctx.channel_id`, `ctx.locale`, `ctx.interaction` | who and where |
+| `ctx.name`, `ctx.subcommand`, `ctx.group`, `ctx:CommandPath()` | `"admin users ban"` |
+| `ctx.options` / `ctx:GetOption(name, default)` | option values |
+| `ctx:GetResolved(name)` | user (and member) / channel / role / attachment of an option |
+| `ctx:GetTarget()` | target of a user / message context menu command |
+| `ctx.customId`, `ctx.values`, `ctx.message` | components (`values` = selected options) |
+| `ctx.fields`, `ctx.customId` | modal submit |
+| `ctx.focused` | autocomplete: `{ name, value, type }` |
+| `ctx:HasPermission(flag)` | permissions of the invoking member in that channel |
+| `ctx:Reply(payload, ephemeral?, cb)` | first call responds, later calls become followups (after `Defer` the first reply edits the "thinking..." message) |
+| `ctx:Defer(ephemeral?)`, `ctx:DeferUpdate()` | acknowledge now, answer later |
+| `ctx:Update(payload)` | components: edit the message the component is on |
+| `ctx:Edit(payload)`, `ctx:Delete()`, `ctx:Followup(payload, ephemeral?)` | |
+| `ctx:Modal(modal)`, `ctx:Autocomplete(choices)` | |
+| `ctx:Send(payload)` | plain channel message with the bot token |
+
+**Router.** `local r = disFlip.createRouter(token, { autoDefer = 2.5, errorReply = "..." })`, then `r:command("name" | "name sub" | "name group sub", fn)`, `r:component("custom_id" | "prefix*" | matcherFn, fn)`, `r:modal(...)`, `r:autocomplete(command, fn)`, and `r:attach(gateway)`.
+
+* If a handler has not answered after `autoDefer` seconds (default 2.5, `false` disables) the router acknowledges the interaction for it, so the 3 second window is never missed; your later `ctx:Reply` then edits that message.
+* If a handler throws before answering, the user gets `errorReply` as an ephemeral message and the error is logged.
+
+### Gateway
+
+#### `disFlip.startGateway(token, intents, opts)`
+
+```lua
+local gw = disFlip.startGateway(token, intents, { cache = true, presence = {...}, shard = {0, 1} })
+```
+
+* **intents** - bit mask, default `disFlip.intents.ALL`.
+* Returns a gateway object that **stays valid across reconnects**. The old usage `con["MESSAGE_CREATE"] = fn` and `con.callback.MESSAGE_CREATE = fn` still receives events.
+* `opts.cache = true` enables the [cache](#cache). `opts.presence` is sent when the bot identifies.
+
+What it does for you:
+
+* **Heartbeat** exactly as specified: first beat after `interval * random`, then every interval, `d` is the last sequence number (or `null` before the first event). A heartbeat request from Discord (op 1) is answered at once.
+* **ACK control**: if a heartbeat is not acknowledged the connection is considered dead (zombie), dropped and re-established.
+* **Resume** (op 6) with `session_id`, `resume_gateway_url` and the last `seq` after op 7 (reconnect), after op 9 with `d = true`, and after disconnects. Op 9 with `d = false` and close codes 4007/4009 start a fresh session (identify) after the 1-5 second pause Discord asks for.
+* **Reconnect with exponential backoff**: 1 s, 2 s, 4 s ... up to 60 s (plus up to 20 % jitter); the counter resets once the bot is connected again. Tunable: `disFlip.reconnectBase`, `disFlip.reconnectMax`, `disFlip.reconnectJitter`.
+* **Fatal close codes** (4004 bad token, 4010 / 4011 shard problems, 4012 API version, 4013 invalid intents, 4014 disallowed intents) do **not** retry: the reason is printed (4014: "enable the privileged intent in the Developer Portal") and the `GATEWAY_FATAL` event is fired.
+* No leaked timers: every connection has its own heartbeat timers, all removed when it ends; callbacks of an old socket are ignored.
+* A connection that never sends HELLO within 30 s is dropped and retried.
+
+> The `gwsockets` callback `onDisconnected` does not report a close code in the version documented upstream. In that case the library treats every disconnect as recoverable and relies on Discord's op 9 / the reconnect path, so a wrong token or intents problem shows up as repeated reconnects (with backoff and, with `disFlip.debug = true`, in the log) instead of a clean stop. If your build of `gwsockets` passes `(code, reason)`, the fatal codes above stop the retry loop.
+
+Pseudo events you can hook: `GATEWAY_DISCONNECT` (`{ code, reason, willReconnect }`) and `GATEWAY_FATAL`.
+
+**Gateway object methods**
+
+| Method | |
+| --- | --- |
+| `gw:AddHook(event, fn)` / `gw:AddHook(event, id, fn)` | several hooks per event, run in order; same `id` replaces; returns the id. Event `"*"` receives every event as `fn(data, eventName)`. |
+| `gw:RemoveHook(event, idOrFn)` | |
+| `gw:WaitFor(event, filter, timeout, callback)` | wait for one matching event: `filter` is `function(data) -> bool`, a table of fields that must be equal, or `nil`. `callback(data)` or `callback(nil, "timeout")`. Inside a coroutine leave the callback out and it returns `data` (or `nil, "timeout"`). Returns a handle with `:cancel()`. |
+| `gw:setPresence(status, activity, opts)` | op 3. `status`: `online idle dnd invisible`; `activity`: a string, `disFlip.activity(name, "PLAYING"/"WATCHING"/"LISTENING"/"COMPETING"/"STREAMING"/"CUSTOM")` or a list. Remembered for re-identify. |
+| `gw:requestGuildMembers(guild, { query, limit, user_ids, presences, timeout }, cb)` | op 8, `cb(success, members)` after the last chunk. Needs `GUILD_MEMBERS`. |
+| `gw:close()` | close for good, the bot goes offline, no reconnect |
+| `gw.user`, `gw.applicationId`, `gw.latency` | from READY / heartbeat ACK |
+
+Event hooks are called with the event's `d` payload, see [Gateway events](https://discord.com/developers/docs/topics/gateway-events).
+
+```lua
+gw:WaitFor("MESSAGE_CREATE", function(m) return m.author.id == userId and m.channel_id == channelId end, 30, function(m, err)
+    if err then print("no answer") else print("got: " .. m.content) end
+end)
+
+-- or in a coroutine
+coroutine.wrap(function()
+    local m, err = gw:WaitFor("MESSAGE_CREATE", { channel_id = channelId }, 30)
+end)()
+```
+
+#### Cache
+
+Off by default. With `{ cache = true }` the gateway keeps guilds, channels (and threads), roles and members up to date from `GUILD_CREATE`, `GUILD_UPDATE`, `GUILD_DELETE`, `CHANNEL_*`, `THREAD_*`, `GUILD_ROLE_*`, `GUILD_MEMBER_*` and `GUILD_MEMBERS_CHUNK`.
+
+```lua
+gw.cache:getGuild(id)            gw.cache:getChannel(id)
+gw.cache:getRole(guild, role)    gw.cache:getMember(guild, user)
+gw.cache:guildCount()
+```
+
+* Only members that Discord sends are cached (`GUILD_CREATE` members depend on your intents and guild size; use `requestGuildMembers` for the rest).
+* Hooks for `*_CREATE` / `*_UPDATE` see the cache *already updated*; hooks for `*_DELETE` / `*_REMOVE` still see the old object and it is dropped afterwards.
+* A guild that goes unavailable keeps its data (`guild.unavailable = true`).
 
 #### Intents
 
-Discord Gateway intents control which events your bot receives.
-They can be combined using the bitwise OR operator (`+` in Lua):
+Discord Gateway intents control which events your bot receives. Combine them with `+`, each flag once:
 
 ```lua
 local intents = disFlip.intents.GUILD_MESSAGES + disFlip.intents.GUILD_MEMBERS
@@ -161,111 +442,125 @@ local intents = disFlip.intents.GUILD_MESSAGES + disFlip.intents.GUILD_MEMBERS
 | Intent             | Value      |
 | ------------------ | ---------- |
 | `GUILDS`           | `2^0`      |
-| `GUILD_MEMBERS`    | `2^1`      |
+| `GUILD_MEMBERS` *(privileged)* | `2^1` |
 | `GUILD_MODERATION` | `2^2`      |
 | `GUILD_MESSAGES`   | `2^9`      |
-| `MESSAGE_CONTENT`  | `2^15`     |
+| `MESSAGE_CONTENT` *(privileged)* | `2^15` |
 | `ALL`              | `56052435` |
 
-Example:
+The table also has `GUILD_EXPRESSIONS`, `GUILD_INTEGRATIONS`, `GUILD_WEBHOOKS`, `GUILD_INVITES`, `GUILD_VOICE_STATES`, `GUILD_PRESENCES` *(privileged)*, `GUILD_MESSAGE_REACTIONS`, `GUILD_MESSAGE_TYPING`, `DIRECT_MESSAGES`, `DIRECT_MESSAGE_REACTIONS`, `DIRECT_MESSAGE_TYPING`, `GUILD_SCHEDULED_EVENTS`, `AUTO_MODERATION_*` and the poll intents. `ALL` is the legacy constant `56052435`, kept unchanged for compatibility. Despite its name it is not every intent: it contains the privileged `GUILD_MEMBERS` intent (enable it in the Developer Portal or Discord closes the connection with code 4014) but **not** `MESSAGE_CONTENT`, `GUILD_PRESENCES` and several others. To read message text add `disFlip.intents.MESSAGE_CONTENT` yourself: `disFlip.intents.ALL + disFlip.intents.MESSAGE_CONTENT`.
 
-```lua
-local intents = disFlip.intents.GUILD_MESSAGES + disFlip.intents.GUILD_MEMBERS
-bot:initWss(intents)
-```
-
----
-
-### Gateway Events
-
-When connected via `startGateway`, you can assign hooks to event names:
-
-```lua
-con["MESSAGE_CREATE"] = function(data) print(data.content) end
-```
-
-Reference for event types: [Discord Gateway Events](https://discord.com/developers/docs/topics/gateway#events)
-
----
+`disFlip.op` holds the opcodes and close codes.
 
 ---
 
 ## 🤖 Bot Wrapper: `bot.lua`
 
-### Creating a Bot
+### Creating a bot
 
 ```lua
-local bot = dsBot(token, guildId)
+local bot = dsBot(token)            -- any number of guilds
+local bot = dsBot(token, guildId)   -- with a default guild
 ```
 
-* **token** - bot token.
-* **guildId** - target guild ID.
+An invalid token raises an error. `bot.user` / `bot.id` hold the bot's own user.
 
----
-
-### Methods
-
-#### `bot:Auth()`
-
-Authenticate the bot.
-
-#### `bot:SendMsg(channel, msg, embed)`
-
-Send a message.
-
-#### `bot:FormatEmbed(title, desc, color, footer)`
-
-Create an embed.
-
-#### `bot:createChannel(name, category, access)`
-
-Create a channel in the guild.
-
-#### `bot:deleteChannel(channel)`
-
-Delete a channel.
-
-#### `bot:ReadMessages(channel, callback)`
-
-Read channel messages.
-
-#### `bot:AwaitMessage(channel, callback)`
-
-Wait for a new message in a channel.
-
-#### `bot:GetGuildMembers(callback)`
-
-Get guild members and roles.
-
-#### `bot:initWss(intents)`
-
-Start gateway connection with intents.
-
-#### `bot:AddHook(eventName, callback)`
-
-Register an event hook.
+**Several guilds.** Methods that need a guild (`createChannel`, `Kick`, `Ban`, `AddRole`, `GetMember`, `GetGuildMembers`, ...) use the default guild. Without one they raise a clear error. Use a view for another guild:
 
 ```lua
-bot:AddHook("MESSAGE_CREATE", function(data)
-    print(data.content)
+bot:Guild("123456"):Kick(userId, "spam")
+```
+
+The view shares token, gateway, handlers and cache with the bot. With the cache on, `bot:CachedGuild(id)` etc. cover every guild the bot is in.
+
+### Methods (legacy, unchanged)
+
+| Method | |
+| --- | --- |
+| `bot:Auth()` | Authenticate, returns `true`/`false` |
+| `bot:SendMsg(channel, msg, embed, cb?)` | Send a message |
+| `bot:FormatEmbed(title, desc, color, footer)` | Create an embed |
+| `bot:createChannel(name, category, access, cb?)` | Text channel in the default guild |
+| `bot:deleteChannel(channel, cb?)` | |
+| `bot:ReadMessages(channel, callback)` | |
+| `bot:AwaitMessage(channel, callback)` | Legacy polling, prefer `WaitFor` |
+| `bot:GetGuildMembers(callback)` | Roles by name, paginated |
+| `bot:initWss(intents, opts?)` | Start the gateway (`opts`: `cache`, `presence`, `syncCommands`) |
+| `bot:AddHook(eventName, callback)` | Register an event hook |
+
+`AddHook` may now be called **before** `initWss` and several times for the same event; it returns an id for `bot:RemoveHook(event, id)`. `bot:AddHook(event, id, fn)` replaces the hook with that id.
+
+### New methods
+
+All accept the optional trailing `callback(success, data, status)` of the function they wrap.
+
+* **Messages** `Send(channel, payload)`, `Reply(channel, message, payload)`, `GetMessage`, `GetMessages`, `EditMsg`, `DeleteMsg`, `BulkDelete`, `Crosspost`, `React`, `Unreact`, `GetReactions`, `Pin`, `Unpin`, `GetPins`, `Typing`, `CreateDM`, `SendDM`, `Embed()`
+* **Channels** `CreateChannel(opts)`, `CreateVoiceChannel`, `CreateCategory`, `CreateForumChannel`, `EditChannel`, `GetChannel`, `GetGuildChannels`
+* **Threads** `StartThread`, `StartThreadFromMessage`, `CreateForumPost`, `JoinThread`, `LeaveThread`, `AddThreadMember`, `RemoveThreadMember`, `GetActiveThreads`, `GetArchivedThreads`, `ArchiveThread`
+* **Guild** `GetGuild`, `GetRoles`, `GetMember`, `SearchMembers`, `EditMember`, `SetNickname`, `AddRole`, `RemoveRole`, `Kick`, `Ban`, `Unban`, `GetBans`, `Timeout`, `ListGuildMembers`
+* **Webhooks** `CreateWebhook`, `GetChannelWebhooks`, `DeleteWebhook`
+* **Gateway** `WaitFor(event, filter, timeout, cb)`, `SetPresence(status, activity)`, `RequestGuildMembers(guild, opts, cb)`, `RemoveHook`, `Close()`
+* **Cache** `Cache()`, `CachedGuild(id?)`, `CachedChannel(id)`, `CachedRole(guild?, id)`, `CachedMember(guild?, id)`
+
+### Slash commands and interactions with dsBot
+
+```lua
+local bot = dsBot(token)
+bot:initWss(disFlip.intents.GUILDS, { syncCommands = "GUILD_ID" })   -- true = global; a guild id = only that guild
+
+bot:SlashCommand("greet", "Say hello", {
+    disFlip.option("user", "who", "Who to greet", { required = true }),
+}, function(ctx)
+    local user = ctx:GetResolved("who")
+    ctx:Reply({
+        content = "Hello " .. disFlip.mentionUser(user.id) .. "!",
+        components = { disFlip.actionRow(disFlip.button("Wave back", "PRIMARY", "wave:" .. user.id)) },
+    })
+end)
+
+bot:OnComponent("wave:*", function(ctx)
+    ctx:Update({ content = "👋 waved back by " .. ctx.user.username, components = {} })
+end)
+
+bot:SlashCommand("report", "Report a bug", function(ctx)
+    ctx:Modal(disFlip.modal("bugform", "Bug report", {
+        disFlip.textInput("what", "What happened?", "paragraph", { max_length = 500 }),
+    }))
+end)
+
+bot:OnModal("bugform", function(ctx)
+    ctx:Defer(true)                       -- ephemeral "thinking..."
+    -- ... slow work ...
+    ctx:Reply("Thanks, got: " .. ctx.fields.what)   -- edits the deferred message
+    ctx:Followup("Ticket #1 created", true)
 end)
 ```
 
+| Method | |
+| --- | --- |
+| `bot:SlashCommand(name, description, options, handler, extra?)` | Define a command and its handler (`options` may be left out) |
+| `bot:Command(path, handler)` | Handler for `"name sub"` / `"name group sub"` |
+| `bot:UserCommand(name, handler)`, `bot:MessageCommand(name, handler)` | Right-click commands |
+| `bot:OnComponent(customId, handler)`, `bot:OnModal(...)`, `bot:OnAutocomplete(command, handler)` | custom_id: exact, `"prefix*"` or `function(id) -> bool` |
+| `bot:SyncCommands(guild?, cb?)` | Send all defined commands to Discord (replaces the existing list of that scope) |
+| `bot:GetCommands(guild?, cb)`, `bot:DeleteCommand(id, guild?, cb)` | |
+| `bot:Router()` | Router settings, e.g. `bot:Router().autoDefer = false` |
+
+Commands must be registered with Discord to appear: either `initWss(intents, { syncCommands = ... })` (runs once at the first READY) or call `bot:SyncCommands()` yourself. Do not sync on every restart of a busy bot; there is a daily limit for creating commands, and global commands take a while to propagate. During development use a guild id.
+
 ---
 
-### Example Bot
+## 🧪 Tests
 
-```lua
-local myBot = dsBot("TOKEN_HERE", "GUILD_ID")
+The repository has a test stand that runs outside the game. `tests/mock.lua` fakes the Garry's Mod environment (`util`, `timer` with a virtual clock, `reqwest`, `GWSockets`, `CurTime`, ...), so requests, JSON bodies, rate-limit queues, the Gateway state machine, builders and the cache can be checked without a server:
 
-myBot:initWss(disFlip.intents.GUILD_MESSAGES + disFlip.intents.GUILD_MEMBERS)
-
-myBot:AddHook("MESSAGE_CREATE", function(data)
-    print("New message: " .. data.content)
-end)
-
-myBot:SendMsg("CHANNEL_ID", "Hello world!")
 ```
+luajit tests/run.lua
+```
+
+It exits with code 0 only if every check passes. The tests live in `tests/`, outside `lua/autorun`, so Garry's Mod never loads them.
+
+The mock replaces the network and the game, so passing tests prove the library's logic, not that it talks to a live Discord or runs inside a real server.
 
 ---
 
@@ -273,8 +568,11 @@ myBot:SendMsg("CHANNEL_ID", "Hello world!")
 
 * [Discord API Docs](https://discord.com/developers/docs/intro)
 * [Gateway Intents](https://discord.com/developers/docs/topics/gateway#gateway-intents)
-* [Gateway Events](https://discord.com/developers/docs/topics/gateway#events)
+* [Gateway Events](https://discord.com/developers/docs/topics/gateway-events)
+* [Application Commands](https://discord.com/developers/docs/interactions/application-commands) and [Receiving and Responding](https://discord.com/developers/docs/interactions/receiving-and-responding)
+* [Message Components](https://discord.com/developers/docs/components/reference)
 * [REST API Reference](https://discord.com/developers/docs/resources/channel)
+* [Rate Limits](https://discord.com/developers/docs/topics/rate-limits)
 
 ---
 
@@ -285,4 +583,4 @@ To combine intents, just sum them:
 local intents = disFlip.intents.GUILD_MESSAGES + disFlip.intents.MESSAGE_CONTENT
 ```
 
-This way, you don’t need to manually calculate masks.
+Add each flag only once; for permissions use `disFlip.permissionString`, which also guards against duplicates.
