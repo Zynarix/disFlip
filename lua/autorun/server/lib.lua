@@ -2990,6 +2990,12 @@ function disFlip.startGateway(token, ints, opts)
         return nil
     end
     opts = opts or {}
+    if ints ~= nil and type(ints) ~= "number" then
+        error("startGateway: intents must be a number (add up disFlip.intents.*), got " .. type(ints), 2)
+    end
+    if type(token) ~= "string" or bareToken(token):find("^%s*$") then
+        error("startGateway: a bot token (a non-empty string) is required, got " .. type(token), 2)
+    end
     gatewaySeq = gatewaySeq + 1
     local gw = setmetatable({
         id = gatewaySeq,
@@ -3170,20 +3176,24 @@ function Reaction:Reply(payload, callback)
     return disFlip.replyMessage(tokenOf(self), self.channel_id, self.message_id, payload, callback)
 end
 
--- gw:OnMessage(function(msg) ... end, opts?)
---   opts.ignoreSelf  skip messages written by this bot (default true, avoids answering itself)
---   opts.ignoreBots  skip every bot account (default false)
---   opts.prefix      only messages starting with it; the handler gets (msg, commandName, args, argString)
--- Returns the hook id.
-local function messageFilter(self, fn, opts)
+-- Handlers for gateway:OnMessage & co. `src` is anything with .token and .user (a gateway,
+-- or the bot wrapper before its gateway exists). Returns a list of { event, fn }; the
+-- first entry is the main event. Used by Gateway:OnX and by dsBot:OnX.
+--   message / messageUpdate options:
+--     ignoreSelf  skip messages written by this bot (default true, avoids answering itself)
+--     ignoreBots  skip every bot account (default false)
+--     prefix      only messages starting with it; the handler gets (msg, commandName, args, argString)
+--   reaction options: ignoreSelf (default true), removals (also report removed reactions)
+local function messageFilter(src, fn, opts)
     opts = opts or {}
     local ignoreSelf = opts.ignoreSelf ~= false
     return function(d)
         if type(d) ~= "table" then return end
         local author = d.author
-        if ignoreSelf and author and self.user and author.id == self.user.id then return end
+        local me = src.user
+        if ignoreSelf and author and me and author.id == me.id then return end
         if opts.ignoreBots and author and author.bot then return end
-        local msg = disFlip.wrapMessage(self.token, d)
+        local msg = disFlip.wrapMessage(src.token, d)
         if opts.prefix then
             local name, args, argString = msg:Command(opts.prefix)
             if not name then return end
@@ -3193,41 +3203,49 @@ local function messageFilter(self, fn, opts)
     end
 end
 
-function Gateway:OnMessage(fn, opts)
-    if type(fn) ~= "function" then error("OnMessage needs a function", 2) end
-    return self:AddHook("MESSAGE_CREATE", messageFilter(self, fn, opts))
-end
-function Gateway:OnMessageUpdate(fn, opts)
-    if type(fn) ~= "function" then error("OnMessageUpdate needs a function", 2) end
-    return self:AddHook("MESSAGE_UPDATE", messageFilter(self, fn, opts))
-end
-function Gateway:OnMemberJoin(fn)
-    if type(fn) ~= "function" then error("OnMemberJoin needs a function", 2) end
-    local gw = self
-    return self:AddHook("GUILD_MEMBER_ADD", function(d) fn(disFlip.wrapMember(gw.token, d)) end)
-end
--- GUILD_MEMBER_REMOVE carries { guild_id, user } only
-function Gateway:OnMemberLeave(fn)
-    if type(fn) ~= "function" then error("OnMemberLeave needs a function", 2) end
-    local gw = self
-    return self:AddHook("GUILD_MEMBER_REMOVE", function(d) fn(disFlip.wrapMember(gw.token, d)) end)
-end
--- fn(reaction, removed). opts.removals = true also reports removed reactions.
-function Gateway:OnReaction(fn, opts)
-    if type(fn) ~= "function" then error("OnReaction needs a function", 2) end
+function disFlip.eventHandlers(kind, src, fn, opts)
+    if type(fn) ~= "function" then error("handler for " .. tostring(kind) .. " needs a function", 3) end
     opts = opts or {}
-    local gw = self
-    local function handler(removed)
-        return function(d)
-            if type(d) ~= "table" then return end
-            if opts.ignoreSelf ~= false and gw.user and d.user_id == gw.user.id then return end
-            fn(disFlip.wrapReaction(gw.token, d), removed)
+    if kind == "message" then
+        return { { event = "MESSAGE_CREATE", fn = messageFilter(src, fn, opts) } }
+    elseif kind == "messageUpdate" then
+        return { { event = "MESSAGE_UPDATE", fn = messageFilter(src, fn, opts) } }
+    elseif kind == "memberJoin" then
+        return { { event = "GUILD_MEMBER_ADD", fn = function(d) fn(disFlip.wrapMember(src.token, d)) end } }
+    elseif kind == "memberLeave" then
+        -- GUILD_MEMBER_REMOVE carries { guild_id, user } only
+        return { { event = "GUILD_MEMBER_REMOVE", fn = function(d) fn(disFlip.wrapMember(src.token, d)) end } }
+    elseif kind == "reaction" then
+        local function handler(removed)
+            return function(d)
+                if type(d) ~= "table" then return end
+                local me = src.user
+                if opts.ignoreSelf ~= false and me and d.user_id == me.id then return end
+                fn(disFlip.wrapReaction(src.token, d), removed)
+            end
         end
+        local list = { { event = "MESSAGE_REACTION_ADD", fn = handler(false) } }
+        if opts.removals then list[2] = { event = "MESSAGE_REACTION_REMOVE", fn = handler(true) } end
+        return list
     end
-    local id_ = self:AddHook("MESSAGE_REACTION_ADD", handler(false))
-    if opts.removals then self:AddHook("MESSAGE_REACTION_REMOVE", id_, handler(true)) end
+    error("unknown event handler kind: " .. tostring(kind), 2)
+end
+
+local function addHandlers(gw, kind, fn, opts)
+    local id_
+    for _, h in ipairs(disFlip.eventHandlers(kind, gw, fn, opts)) do
+        id_ = gw:AddHook(h.event, id_, h.fn)
+    end
     return id_
 end
+
+-- gw:OnMessage(function(msg) ... end, opts?) -> hook id
+function Gateway:OnMessage(fn, opts) return addHandlers(self, "message", fn, opts) end
+function Gateway:OnMessageUpdate(fn, opts) return addHandlers(self, "messageUpdate", fn, opts) end
+function Gateway:OnMemberJoin(fn) return addHandlers(self, "memberJoin", fn) end
+function Gateway:OnMemberLeave(fn) return addHandlers(self, "memberLeave", fn) end
+-- fn(reaction, removed)
+function Gateway:OnReaction(fn, opts) return addHandlers(self, "reaction", fn, opts) end
 
 disFlip.Message, disFlip.Member, disFlip.Reaction = Message, Member, Reaction
 
@@ -3908,7 +3926,9 @@ function Ctx:HasPermission(flag) return disFlip.hasPermission(self.permissions, 
 local function ack(self)
     self.acked = true
     self.ackPending = true
-    timer.Remove("DisFlipAD_" .. tostring(self.id))
+    local tname = "DisFlipAD_" .. tostring(self.id)
+    timer.Remove(tname)
+    if self.router then self.router.timers[tname] = nil end
 end
 
 -- The callback request has to be finished before anything is sent to the
@@ -4132,6 +4152,7 @@ function disFlip.createRouter(token, opts)
     local r = setmetatable({
         token = token,
         commands = newTable(), components = newTable(), modals = newTable(), autocompletes = newTable(),
+        timers = {}, -- names of the auto-defer timers that are still waiting
         autoDefer = opts.autoDefer == nil and 2.5 or opts.autoDefer,
         errorReply = opts.errorReply == nil and "Something went wrong while running this command." or opts.errorReply,
     }, Router)
@@ -4188,7 +4209,11 @@ function Router:handle(interaction)
     if self.autoDefer and needsAck then
         -- an interaction has to be answered within 3 seconds: if the handler is still
         -- busy (e.g. waiting for a REST call) acknowledge for it, its Reply then edits
-        timer.Create("DisFlipAD_" .. tostring(ctx.id), self.autoDefer, 1, function()
+        local tname = "DisFlipAD_" .. tostring(ctx.id)
+        self.timers[tname] = true
+        ctx.router = self
+        timer.Create(tname, self.autoDefer, 1, function()
+            self.timers[tname] = nil
             if not ctx.acked then
                 if interaction.type == IT.MESSAGE_COMPONENT or interaction.type == IT.MODAL_SUBMIT and interaction.message then
                     ctx:DeferUpdate()
@@ -4218,6 +4243,13 @@ end
 function Router:detach()
     if self.gateway then self.gateway:RemoveHook("INTERACTION_CREATE", "__disflip_router") end
     self.gateway = nil
+end
+
+-- Detach and remove every timer that is still waiting (auto-defer). Handlers stay registered.
+function Router:shutdown()
+    self:detach()
+    for name in pairs(self.timers) do timer.Remove(name) end
+    self.timers = {}
 end
 
 disFlip.Router = Router

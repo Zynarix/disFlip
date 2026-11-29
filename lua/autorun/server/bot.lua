@@ -35,8 +35,14 @@ end
 -- dsBot(token)           bot for any number of guilds
 -- dsBot(token, guildId)  bot with a default guild (used by createChannel, GetGuildMembers, Kick ...)
 function dsBot_mt.__call(_, token, guild)
+    if type(token) ~= "string" or token:gsub("^Bot ", ""):find("^%s*$") then
+        error("dsBot(token, guildId): the bot token has to be a non-empty string, got " .. type(token), 2)
+    end
+    if guild ~= nil and type(guild) ~= "string" and type(guild) ~= "number" then
+        error("dsBot(token, guildId): the guild id has to be a string, got " .. type(guild), 2)
+    end
     local self = setmetatable({}, dsBot_mt)
-    protected[self] = { p__token = token, p__hooks = {}, p__router = disFlip.createRouter(token) }
+    protected[self] = { p__token = token, p__hooks = {}, p__awaits = {}, p__router = disFlip.createRouter(token) }
     rawset(self, "guild", guild and tostring(guild) or nil)
     rawset(self, "commandDefs", {})
     local ok = self:Auth()
@@ -199,10 +205,44 @@ function dsBot:ListGuildMembers(opts, callback)
     disFlip.listGuildMembers(self.p__token, self:_guild(), opts, callback)
 end
 
+-- more messages and reactions
+dsBot.SendLong = wrap("sendLong")                        -- (channel, text | payload, cb) splits above 2000 characters
+dsBot.RemoveUserReaction = wrap("removeUserReaction")    -- (channel, message, emoji, user, cb)
+dsBot.RemoveAllReactions = wrap("removeAllReactions")    -- (channel, message, emoji?, cb)
+dsBot.GetThreadMembers = wrap("getThreadMembers")
+
+-- users, roles, invites, emojis, audit log
+dsBot.GetUser = wrap("getUser")                          -- (user, cb)
+dsBot.GetBotGuilds = wrap("getBotGuilds")                -- ({limit, before, after}, cb)
+dsBot.LeaveGuild = wrap("leaveGuild")                    -- (guild, cb)
+dsBot.CreateRole = wrapGuild("createRole")               -- ({name, permissions, color, hoist, reason}, cb)
+dsBot.EditRole = wrapGuild("editRole")                   -- (role, opts, cb)
+dsBot.DeleteRole = wrapGuild("deleteRole")               -- (role, reason?, cb)
+dsBot.GetEmojis = wrapGuild("getEmojis")
+dsBot.CreateEmoji = wrapGuild("createEmoji")             -- (name, dataUri, reason?, cb)
+dsBot.DeleteEmoji = wrapGuild("deleteEmoji")             -- (emoji, reason?, cb)
+dsBot.GetAuditLog = wrapGuild("getAuditLog")             -- ({user_id, action_type, before, limit}, cb)
+dsBot.EditGuild = wrapGuild("editGuild")                 -- (data, reason?, cb)
+dsBot.MoveMember = wrapGuild("moveMember")               -- (user, voiceChannel|nil, reason?, cb)
+dsBot.GetGuildInvites = wrapGuild("getGuildInvites")
+dsBot.CreateInvite = wrap("createInvite")                -- (channel, {max_age, max_uses}, cb)
+dsBot.GetChannelInvites = wrap("getChannelInvites")
+dsBot.DeleteInvite = wrap("deleteInvite")                -- (code, reason?, cb)
+
 -- webhooks
 dsBot.CreateWebhook = wrap("createWebhook")              -- (channel, name, avatar?, cb)
 dsBot.GetChannelWebhooks = wrap("getChannelWebhooks")
 dsBot.DeleteWebhook = wrap("deleteWebhook")
+-- executing a webhook needs no bot token, only its id and token
+function dsBot:ExecuteWebhook(webhook, webhookToken, payload, opts, callback)
+    return disFlip.executeWebhook(webhook, webhookToken, payload, opts, callback)
+end
+function dsBot:EditWebhookMessage(webhook, webhookToken, message, payload, callback)
+    return disFlip.editWebhookMessage(webhook, webhookToken, message, payload, callback)
+end
+function dsBot:DeleteWebhookMessage(webhook, webhookToken, message, callback)
+    return disFlip.deleteWebhookMessage(webhook, webhookToken, message, callback)
+end
 
 -- legacy reading
 function dsBot:ReadMessages(channel, callback)
@@ -210,8 +250,11 @@ function dsBot:ReadMessages(channel, callback)
 end
 
 -- legacy polling version, prefer bot:WaitFor("MESSAGE_CREATE", ...) with the gateway
+-- (deprecated, see disFlip.awaitMsg). The poll timer is removed by bot:Shutdown().
 function dsBot:AwaitMessage(channel, callback)
-    return disFlip.awaitMsg(self.p__token, channel, callback)
+    local name = disFlip.awaitMsg(self.p__token, channel, callback)
+    self.p__awaits[name] = true
+    return name
 end
 
 ----------------------------------------------------------------------
@@ -229,6 +272,9 @@ end
 -- one. Hooks added directly with bot.con:AddHook belong to the old connection and are lost.
 function dsBot:initWss(intents, opts)
     opts = opts or {}
+    if intents ~= nil and type(intents) ~= "number" then
+        error("initWss: intents must be a number (add up disFlip.intents.*), got " .. type(intents), 2)
+    end
     if self.con then
         self.con:close()
         self.con = nil -- never keep a closed gateway around, even if the new one cannot start
@@ -256,28 +302,63 @@ end
 -- Add a handler for a gateway event. Several handlers per event are allowed.
 -- Returns an id for RemoveHook. May be called before initWss.
 -- Hooks are remembered by the bot so they survive a second initWss.
+--   bot:AddHook("MESSAGE_CREATE", fn)                       one handler
+--   bot:AddHook("MESSAGE_CREATE", "id", fn)                 with your own id (replaces the same id)
+--   bot:AddHook({ "GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE" }, fn)   one handler, several events
+--   bot:AddHook("MESSAGE_CREATE", { fn1, fn2 })             a list of handlers (removed together)
+-- Event names are case-insensitive. An error inside a handler is logged with its name and
+-- never stops the other handlers or the gateway.
 local hookSeq = 0
+
+local function storeHook(self, event, hid, fn)
+    local found
+    for _, h in ipairs(self.p__hooks) do
+        if h.event == event and h.id == hid then h.fn, found = fn, true end
+    end
+    if not found then table.insert(self.p__hooks, { event = event, id = hid, fn = fn }) end
+    if self.con then self.con:AddHook(event, hid, fn) end
+end
 
 function dsBot:AddHook(name, a, b)
     local id, fn = a, b
-    if type(a) == "function" then fn, id = a, nil end
-    if type(fn) ~= "function" then error("AddHook needs a function", 2) end
+    if type(a) == "function" or (type(a) == "table" and b == nil) then fn, id = a, nil end
+    if type(fn) ~= "function" and type(fn) ~= "table" then error("AddHook needs a function (or a list of functions)", 2) end
+    if type(fn) == "table" then
+        if #fn == 0 then error("AddHook got an empty list of functions", 2) end
+        for i, f in ipairs(fn) do
+            if type(f) ~= "function" then error("AddHook: item " .. i .. " of the handler list is not a function", 2) end
+        end
+    end
+    if type(name) ~= "table" and (type(name) ~= "string" or name == "") then
+        error("AddHook: the event name must be a non-empty string like \"MESSAGE_CREATE\", got " .. type(name), 2)
+    end
     local hid = id
     if hid == nil then
         -- a counter that only goes up: the id of a removed hook is never issued again
         hookSeq = hookSeq + 1
-        hid = "bot" .. hookSeq .. ":" .. tostring(name)
+        hid = "bot" .. hookSeq .. ":" .. (type(name) == "table" and "multi" or tostring(name))
     end
-    local found
-    for _, h in ipairs(self.p__hooks) do
-        if h.event == name and h.id == hid then h.fn, found = fn, true end
+    for _, ev in ipairs(type(name) == "table" and name or { name }) do
+        storeHook(self, disFlip.normalizeEventName(ev, 3), hid, fn)
     end
-    if not found then table.insert(self.p__hooks, { event = name, id = hid, fn = fn }) end
-    if self.con then self.con:AddHook(name, hid, fn) end
     return hid
 end
 
+-- bot:AddHooks({ MESSAGE_CREATE = fn, READY = { fn1, fn2 } }) -> { EVENT = id }
+function dsBot:AddHooks(map)
+    if type(map) ~= "table" then error("AddHooks needs a table { EVENT = function | list }", 2) end
+    local ids = {}
+    for event, fn in pairs(map) do ids[event] = self:AddHook(event, fn) end
+    return ids
+end
+
 function dsBot:RemoveHook(name, idOrFn)
+    if type(name) == "table" then
+        local any = false
+        for _, ev in ipairs(name) do if self:RemoveHook(ev, idOrFn) then any = true end end
+        return any
+    end
+    if type(name) == "string" and name ~= "*" then name = name:upper() end
     local removed = false
     for i = #self.p__hooks, 1, -1 do
         local h = self.p__hooks[i]
@@ -289,6 +370,30 @@ function dsBot:RemoveHook(name, idOrFn)
     if self.con and self.con:RemoveHook(name, idOrFn) then removed = true end
     return removed
 end
+
+-- The same handlers as gateway:OnMessage & co., usable before initWss and kept over a second
+-- initWss. They receive objects with methods: msg:Reply("pong"), member:Kick() ...
+--   bot:OnMessage(function(msg) if msg.content == "!ping" then msg:Reply("pong") end end)
+--   bot:OnMessage(function(msg, cmd, args) ... end, { prefix = "!" })
+-- options: ignoreSelf (default true), ignoreBots, prefix; see disFlip.eventHandlers
+local function onEvent(self, kind, fn, opts)
+    local bot = self
+    local src = setmetatable({}, { __index = function(_, key)
+        if key == "token" then return bot.p__token end
+        if key == "user" then return bot.user end
+    end })
+    local id_
+    for _, h in ipairs(disFlip.eventHandlers(kind, src, fn, opts)) do
+        id_ = self:AddHook(h.event, id_, h.fn)
+    end
+    return id_
+end
+
+function dsBot:OnMessage(fn, opts) return onEvent(self, "message", fn, opts) end
+function dsBot:OnMessageUpdate(fn, opts) return onEvent(self, "messageUpdate", fn, opts) end
+function dsBot:OnMemberJoin(fn) return onEvent(self, "memberJoin", fn) end
+function dsBot:OnMemberLeave(fn) return onEvent(self, "memberLeave", fn) end
+function dsBot:OnReaction(fn, opts) return onEvent(self, "reaction", fn, opts) end
 
 -- Wait for the next event matching filter (function(data) -> bool, or a table of
 -- fields that must be equal). callback(data) or callback(nil, "timeout").
@@ -309,8 +414,29 @@ function dsBot:RequestGuildMembers(guild, opts, callback)
     return self.con:requestGuildMembers(guild or self:_guild(), opts, callback)
 end
 
+-- Close the gateway only (the bot goes offline, REST keeps working).
 function dsBot:Close()
     if self.con then self.con:close() end
+end
+
+-- Stop everything this bot started, so no timer or request is left behind:
+--   * the gateway is closed (no reconnect), pending WaitFor / RequestGuildMembers get "closed"
+--   * the interaction router is detached and its auto-defer timers are removed
+--   * AwaitMessage poll timers are removed
+--   * requests of this bot that are still waiting in the rate limit queue are cancelled
+-- Returns how many queued requests were cancelled. Hooks and command definitions are kept,
+-- so bot:initWss() can start the bot again. Safe to call twice.
+function dsBot:Shutdown()
+    if self.con then
+        self.con:close()
+        self.con = nil
+    end
+    self:_router():shutdown()
+    for name in pairs(self.p__awaits) do
+        timer.Remove(name)
+        self.p__awaits[name] = nil
+    end
+    return disFlip.cancelQueued(self.p__token)
 end
 
 -- Cache accessors (need initWss(intents, { cache = true }))
