@@ -103,6 +103,7 @@ local suites = {
     "test_objects",
     "test_commands",
     "test_bot2",
+    "test_readme",
 }
 
 local missing = {}
