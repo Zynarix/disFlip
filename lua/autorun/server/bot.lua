@@ -1,80 +1,379 @@
+-- dsBot: convenient wrapper around disFlip (lib.lua)
+-- GMod loads this file BEFORE lib.lua (alphabetical order), so nothing here may
+-- use the disFlip global while the file loads, only inside functions.
+
 dsBot = {}
 dsBot.__index = dsBot
 
 local dsBot_mt = {}
 
-function dsBot_mt.__index(_, key)
-    if string.find(key, "^p__") then
-        return nil
-    end
-    return dsBot[key]
+-- Protected "p__" fields (token, router, early hooks) live here instead of in the bot
+-- table: a field stored in the table itself could be overwritten without __newindex
+-- ever being called. They can be read (bot.p__token) but not assigned.
+local protected = setmetatable({}, { __mode = "k" })
+
+local function isProtected(key)
+    return type(key) == "string" and string.find(key, "^p__") ~= nil
 end
 
-function dsBot_mt.__newindex(_, key, value)
-    if string.find(key, "^p__") then
+function dsBot_mt.__index(self, key)
+    if isProtected(key) then
+        local p = protected[self]
+        return p and p[key]
+    end
+    -- rawget: dsBot has this very metatable, plain dsBot[key] would recurse forever
+    return rawget(dsBot, key)
+end
+
+function dsBot_mt.__newindex(self, key, value)
+    if isProtected(key) then
         error("You cannot overwrite bot protected key: " .. key, 2)
     end
-    rawset(_, key, value)
+    rawset(self, key, value)
 end
 
+-- dsBot(token)           bot for any number of guilds
+-- dsBot(token, guildId)  bot with a default guild (used by createChannel, GetGuildMembers, Kick ...)
 function dsBot_mt.__call(_, token, guild)
     local self = setmetatable({}, dsBot_mt)
-    rawset(self, "p__token", token)
-    rawset(self, "guild", guild)
+    protected[self] = { p__token = token, p__hooks = {}, p__router = disFlip.createRouter(token) }
+    rawset(self, "guild", guild and tostring(guild) or nil)
+    rawset(self, "commandDefs", {})
     if self:Auth() then
-        print("Bot authorized for guild " .. tostring(guild))
+        if disFlip.debug then
+            print("Bot authorized" .. (guild and (" for guild " .. tostring(guild)) or ""))
+        end
         return self
     else
         error("disFlip bot can't auth()!", 2)
     end
 end
 
+----------------------------------------------------------------------
+-- Auth and identity
+----------------------------------------------------------------------
+
+-- Returns true if the token is valid. Also fills bot.user.
 function dsBot:Auth()
     local ok = false
     disFlip.auth(self.p__token, function(success, res)
         if success and res then
             ok = true
+            self.user = res
+            self.id = res.id
         else
-            print("Auth failed: " .. util.TableToJSON(res))
+            print("Auth failed: " .. util.TableToJSON(res or {}))
         end
     end)
     return ok
 end
 
-function dsBot:SendMsg(channel, msg, embed)
-    disFlip.sendMessage(self.p__token, channel, msg, embed)
+-- The default guild, or an error if the bot has none (use bot:Guild(id))
+function dsBot:_guild()
+    if not self.guild then
+        error("this bot has no default guild: pass one to dsBot(token, guildId) or use bot:Guild(id):Method()", 3)
+    end
+    return self.guild
 end
+
+-- A view of this bot bound to another guild: bot:Guild("123"):Kick(user)
+-- It shares token, gateway, hooks and cache with the bot.
+function dsBot:Guild(id)
+    local parent = self
+    id = tostring(id)
+    return setmetatable({ guild = id }, {
+        __index = function(_, key) return parent[key] end,
+        __newindex = function(t, key, value)
+            if key == "guild" then rawset(t, key, value) else parent[key] = value end
+        end
+    })
+end
+
+----------------------------------------------------------------------
+-- Wrappers: thin forwards to disFlip.* with the bot token filled in.
+-- Every one accepts the optional trailing callback(success, data, status) of the function it wraps.
+----------------------------------------------------------------------
+
+local function wrap(fn)
+    return function(self, ...) return disFlip[fn](self.p__token, ...) end
+end
+
+local function wrapGuild(fn)
+    return function(self, ...) return disFlip[fn](self.p__token, self:_guild(), ...) end
+end
+
+-- messages
+function dsBot:SendMsg(channel, msg, embed, callback)
+    disFlip.sendMessage(self.p__token, channel, msg, embed, callback)
+end
+dsBot.Send = wrap("sendMessageEx")           -- (channel, payload, cb)
+dsBot.Reply = wrap("replyMessage")           -- (channel, message, payload, cb)
+dsBot.GetMessage = wrap("getMessage")        -- (channel, message, cb)
+dsBot.GetMessages = wrap("getMessages")      -- (channel, {limit, before, after, around}, cb)
+dsBot.EditMsg = wrap("editMessage")          -- (channel, message, payload, cb)
+dsBot.DeleteMsg = wrap("deleteMessage")      -- (channel, message, reason?, cb)
+dsBot.BulkDelete = wrap("bulkDelete")        -- (channel, ids, reason?, cb)
+dsBot.Crosspost = wrap("crosspostMessage")
+dsBot.React = wrap("addReaction")            -- (channel, message, emoji, cb)
+dsBot.Unreact = wrap("removeReaction")
+dsBot.GetReactions = wrap("getReactions")
+dsBot.Pin = wrap("pinMessage")
+dsBot.Unpin = wrap("unpinMessage")
+dsBot.GetPins = wrap("getPins")
+dsBot.Typing = wrap("triggerTyping")
+dsBot.CreateDM = wrap("createDM")            -- (user, cb)
+dsBot.SendDM = wrap("sendDM")                -- (user, payload, cb)
 
 function dsBot:FormatEmbed(title, desc, color, footer)
     return disFlip.formatEmbed(title, desc, color, footer)
 end
 
-function dsBot:createChannel(name, category, access)
-    disFlip.createChannel(self.p__token, self.guild, name, category, access)
+function dsBot:Embed(base) return disFlip.embed(base) end
+
+-- channels
+function dsBot:createChannel(name, category, access, callback)
+    disFlip.createChannel(self.p__token, self:_guild(), name, category, access, callback)
 end
 
-function dsBot:deleteChannel(channel)
-    disFlip.deleteChannel(self.p__token, channel)
+function dsBot:deleteChannel(channel, callback)
+    disFlip.deleteChannel(self.p__token, channel, callback)
 end
 
+function dsBot:CreateChannel(opts, callback)
+    disFlip.createChannelEx(self.p__token, self:_guild(), opts, callback)
+end
+function dsBot:CreateVoiceChannel(name, category, callback)
+    disFlip.createVoiceChannel(self.p__token, self:_guild(), name, category, callback)
+end
+function dsBot:CreateCategory(name, callback)
+    disFlip.createCategory(self.p__token, self:_guild(), name, callback)
+end
+function dsBot:CreateForumChannel(name, category, callback)
+    disFlip.createForumChannel(self.p__token, self:_guild(), name, category, callback)
+end
+dsBot.EditChannel = wrap("editChannel")      -- (channel, data, reason?, cb)
+dsBot.GetChannel = wrap("getChannel")
+dsBot.GetGuildChannels = wrapGuild("getGuildChannels")
+
+-- threads
+dsBot.StartThread = wrap("startThread")                  -- (channel, opts, cb)
+dsBot.StartThreadFromMessage = wrap("startThreadFromMessage")
+dsBot.CreateForumPost = wrap("createForumPost")
+dsBot.JoinThread = wrap("joinThread")
+dsBot.LeaveThread = wrap("leaveThread")
+dsBot.AddThreadMember = wrap("addThreadMember")
+dsBot.RemoveThreadMember = wrap("removeThreadMember")
+dsBot.GetActiveThreads = wrapGuild("getActiveThreads")
+dsBot.GetArchivedThreads = wrap("getArchivedThreads")
+dsBot.ArchiveThread = wrap("archiveThread")
+
+-- guild and members (use the default guild, or bot:Guild(id):Method())
+dsBot.GetGuild = wrapGuild("getGuild")                   -- (withCounts?, cb)
+dsBot.GetRoles = wrapGuild("getGuildRoles")
+dsBot.GetMember = wrapGuild("getMember")                 -- (user, cb)
+dsBot.SearchMembers = wrapGuild("searchMembers")
+dsBot.EditMember = wrapGuild("editMember")               -- (user, data, reason?, cb)
+dsBot.SetNickname = wrapGuild("setNickname")
+dsBot.AddRole = wrapGuild("addRole")                     -- (user, role, reason?, cb)
+dsBot.RemoveRole = wrapGuild("removeRole")
+dsBot.Kick = wrapGuild("kickMember")                     -- (user, reason?, cb)
+dsBot.Ban = wrapGuild("banMember")                       -- (user, {delete_message_seconds, reason}, cb)
+dsBot.Unban = wrapGuild("unbanMember")
+dsBot.GetBans = wrapGuild("getBans")
+dsBot.Timeout = wrapGuild("timeoutMember")               -- (user, seconds, reason?, cb)
+
+-- legacy: callback(members) with members[id] = { username, roles = {names} }
+function dsBot:GetGuildMembers(callback)
+    disFlip.getGuildMembers(self.p__token, self:_guild(), callback)
+end
+
+-- every member, paginated 1000 at a time: callback(success, memberList, status)
+function dsBot:ListGuildMembers(opts, callback)
+    disFlip.listGuildMembers(self.p__token, self:_guild(), opts, callback)
+end
+
+-- webhooks
+dsBot.CreateWebhook = wrap("createWebhook")              -- (channel, name, avatar?, cb)
+dsBot.GetChannelWebhooks = wrap("getChannelWebhooks")
+dsBot.DeleteWebhook = wrap("deleteWebhook")
+
+-- legacy reading
 function dsBot:ReadMessages(channel, callback)
     return disFlip.msgRead(self.p__token, channel, callback)
 end
 
+-- legacy polling version, prefer bot:WaitFor("MESSAGE_CREATE", ...) with the gateway
 function dsBot:AwaitMessage(channel, callback)
-    disFlip.awaitMsg(self.p__token, channel, callback)
+    return disFlip.awaitMsg(self.p__token, channel, callback)
 end
 
-function dsBot:GetGuildMembers(callback)
-    disFlip.getGuildMembers(self.p__token, self.guild, callback)
+----------------------------------------------------------------------
+-- Gateway
+----------------------------------------------------------------------
+
+-- bot:initWss(intents)
+-- bot:initWss(intents, { cache = true, presence = {...}, syncCommands = true | "guildId" })
+--   cache         keep guilds, channels, roles and members up to date (bot.con.cache)
+--   syncCommands  register the commands defined with SlashCommand when the bot is ready
+--                 (true: global, a guild id: only that guild)
+function dsBot:initWss(intents, opts)
+    opts = opts or {}
+    if self.con then self.con:close() end
+    local con = disFlip.startGateway(self.p__token, intents, opts)
+    if not con then return nil end
+    self.con = con
+
+    -- hooks added before the connection existed
+    for _, h in ipairs(self.p__hooks) do con:AddHook(h.event, h.id, h.fn) end
+
+    self:_router():attach(con)
+
+    if opts.syncCommands then
+        local target = opts.syncCommands ~= true and tostring(opts.syncCommands) or nil
+        local bot = self
+        con:AddHook("READY", "__disflip_sync", function()
+            con:RemoveHook("READY", "__disflip_sync")
+            bot:SyncCommands(target)
+        end)
+    end
+    return con
 end
 
-function dsBot:initWss(intents)
-    self.con = disFlip.startGateway(self.p__token,intents)
+-- Add a handler for a gateway event. Several handlers per event are allowed.
+-- Returns an id for RemoveHook. May be called before initWss.
+function dsBot:AddHook(name, a, b)
+    local id, fn = a, b
+    if type(a) == "function" then fn, id = a, nil end
+    if self.con then
+        -- an anonymous hook must not be passed as (name, nil, fn): nil would count as an id
+        if id == nil then return self.con:AddHook(name, fn) end
+        return self.con:AddHook(name, id, fn)
+    end
+    local hid = id or ("pre" .. tostring(#self.p__hooks + 1) .. name)
+    table.insert(self.p__hooks, { event = name, id = hid, fn = fn })
+    return hid
 end
 
-function dsBot:AddHook(name,callback)
-    self.con[name] = callback
+function dsBot:RemoveHook(name, idOrFn)
+    local removed = false
+    for i = #self.p__hooks, 1, -1 do
+        local h = self.p__hooks[i]
+        if h.event == name and (h.id == idOrFn or h.fn == idOrFn) then
+            table.remove(self.p__hooks, i)
+            removed = true
+        end
+    end
+    if self.con and self.con:RemoveHook(name, idOrFn) then removed = true end
+    return removed
+end
+
+-- Wait for the next event matching filter (function(data) -> bool, or a table of
+-- fields that must be equal). callback(data) or callback(nil, "timeout").
+-- Inside a coroutine, leave the callback out: data = bot:WaitFor(...)
+function dsBot:WaitFor(event, filter, timeout, callback)
+    if not self.con then error("call bot:initWss() before WaitFor", 2) end
+    return self.con:WaitFor(event, filter, timeout, callback)
+end
+
+-- status: online | idle | dnd | invisible; activity: text, disFlip.activity(...) or a list
+function dsBot:SetPresence(status, activity, opts)
+    if not self.con then error("call bot:initWss() before SetPresence", 2) end
+    return self.con:setPresence(status, activity, opts)
+end
+
+function dsBot:RequestGuildMembers(guild, opts, callback)
+    if not self.con then error("call bot:initWss() before RequestGuildMembers", 2) end
+    return self.con:requestGuildMembers(guild or self:_guild(), opts, callback)
+end
+
+function dsBot:Close()
+    if self.con then self.con:close() end
+end
+
+-- Cache accessors (need initWss(intents, { cache = true }))
+function dsBot:Cache() return self.con and self.con.cache end
+
+function dsBot:CachedGuild(id) local c = self:Cache(); return c and c:getGuild(id or self.guild) end
+function dsBot:CachedChannel(id) local c = self:Cache(); return c and c:getChannel(id) end
+function dsBot:CachedRole(guild, id)
+    local c = self:Cache()
+    if id == nil then guild, id = self.guild, guild end
+    return c and c:getRole(guild, id)
+end
+function dsBot:CachedMember(guild, id)
+    local c = self:Cache()
+    if id == nil then guild, id = self.guild, guild end
+    return c and c:getMember(guild, id)
+end
+
+----------------------------------------------------------------------
+-- Interactions
+----------------------------------------------------------------------
+
+function dsBot:_router() return self.p__router end
+
+-- Router settings: bot:Router().autoDefer = false, bot:Router().errorReply = "oops"
+function dsBot:Router() return self:_router() end
+
+-- Define a slash command and its handler.
+--   bot:SlashCommand("echo", "Repeat text", {
+--       disFlip.option("string", "text", "What to say", { required = true })
+--   }, function(ctx) ctx:Reply(ctx:GetOption("text")) end)
+-- The definition is sent to Discord by bot:SyncCommands() (or initWss's syncCommands option).
+-- extra: default_member_permissions, contexts, ... (see disFlip.slashCommand)
+function dsBot:SlashCommand(name, description, options, handler, extra)
+    if type(options) == "function" then handler, options = options, nil end
+    local def = disFlip.slashCommand(name, description, options, extra)
+    self.commandDefs[name] = def
+    if handler then self:_router():command(name, handler) end
+    return def
+end
+
+-- Handler for a path without defining a command, e.g. subcommands:
+--   bot:Command("admin ban", function(ctx) ... end)
+-- (the command itself still has to be defined with SlashCommand / disFlip.slashCommand)
+function dsBot:Command(path, handler)
+    self:_router():command(path, handler)
+end
+
+function dsBot:UserCommand(name, handler, extra)
+    self.commandDefs[name] = disFlip.userCommand(name, extra)
+    self:_router():command(name, handler)
+end
+
+function dsBot:MessageCommand(name, handler, extra)
+    self.commandDefs["message:" .. name] = disFlip.messageCommand(name, extra)
+    self:_router():command(name, handler)
+end
+
+-- custom_id handlers: exact id, "prefix*" or a function(custom_id) -> bool
+function dsBot:OnComponent(customId, handler) self:_router():component(customId, handler) end
+function dsBot:OnModal(customId, handler) self:_router():modal(customId, handler) end
+function dsBot:OnAutocomplete(command, handler) self:_router():autocomplete(command, handler) end
+
+-- Send all commands defined with SlashCommand/UserCommand/MessageCommand to Discord.
+-- This replaces the existing command list of that scope. guild = nil: global commands.
+-- callback(success, commands, status)
+function dsBot:SyncCommands(guild, callback)
+    if type(guild) == "function" then callback, guild = guild, nil end
+    local list, names = {}, {}
+    for key in pairs(self.commandDefs) do names[#names + 1] = key end
+    table.sort(names)
+    for _, key in ipairs(names) do list[#list + 1] = self.commandDefs[key] end
+    disFlip.registerCommands(self.p__token, self.applicationId, list, guild, function(ok, data, status, headers)
+        if not ok and not callback then
+            print("[DisFlip] SyncCommands failed: HTTP " .. tostring(status) .. " " .. disFlip.json.encode(data))
+        end
+        if callback then callback(ok, data, status, headers) end
+    end)
+end
+
+function dsBot:GetCommands(guild, callback)
+    disFlip.getCommands(self.p__token, self.applicationId, guild, callback)
+end
+
+function dsBot:DeleteCommand(commandId, guild, callback)
+    disFlip.deleteCommand(self.p__token, self.applicationId, commandId, guild, callback)
 end
 
 setmetatable(dsBot, dsBot_mt)

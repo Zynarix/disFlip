@@ -400,9 +400,11 @@ function mock.reset()
     package.preload["gwsockets"] = function() return true end
 end
 
+-- GMod runs autorun files alphabetically: bot.lua is loaded BEFORE lib.lua, so
+-- bot.lua must not touch disFlip while loading.
 function mock.loadLib()
-    dofile(mock.root .. "/lua/autorun/server/lib.lua")
     dofile(mock.root .. "/lua/autorun/server/bot.lua")
+    dofile(mock.root .. "/lua/autorun/server/lib.lua")
     return disFlip
 end
 

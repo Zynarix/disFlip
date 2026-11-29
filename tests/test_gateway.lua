@@ -328,6 +328,15 @@ test("AddHook with an id replaces, RemoveHook by id or function", function()
     eq(n, 10)
 end)
 
+test("AddHook(event, nil, fn) is anonymous and does not replace other hooks", function()
+    local d, gw, ws = start()
+    local n = 0
+    gw:AddHook("E", function() n = n + 1 end)
+    gw:AddHook("E", nil, function() n = n + 10 end)
+    ws:_recv({ op = 0, t = "E", s = 1, d = {} })
+    eq(n, 11)
+end)
+
 test("a hook may remove itself while the event is dispatched", function()
     local d, gw, ws = start()
     local n = 0
