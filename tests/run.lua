@@ -98,6 +98,7 @@ local suites = {
     "test_bot",
     "test_compat",
     "test_hardening",
+    "test_format",
 }
 
 local missing = {}

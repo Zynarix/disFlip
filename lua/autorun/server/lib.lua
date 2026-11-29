@@ -1085,14 +1085,117 @@ function disFlip.mentionUser(id) return "<@" .. tostring(id) .. ">" end
 function disFlip.mentionRole(id) return "<@&" .. tostring(id) .. ">" end
 function disFlip.mentionChannel(id) return "<#" .. tostring(id) .. ">" end
 
--- Discord timestamp markdown. style: t T d D f F R (default f)
+-- Discord timestamp markdown. ts: unix time in seconds. style: t T d D f F R s S
+-- (default f) or a name: shortTime, longTime, shortDate, longDate, shortDateTime
+-- (default), longDateTime, relative. Invalid input raises an error.
+local TIMESTAMP_STYLES = {
+    shortTime = "t", longTime = "T", shortDate = "d", longDate = "D",
+    shortDateTime = "f", longDateTime = "F", relative = "R"
+}
 function disFlip.timestampTag(ts, style)
-    return "<t:" .. string.format("%.0f", ts) .. ":" .. (style or "f") .. ">"
+    ts = tonumber(ts)
+    if not ts or ts ~= ts or ts == math.huge or ts == -math.huge then
+        error("timestampTag: ts must be a unix time in seconds, got " .. tostring(ts), 2)
+    end
+    style = TIMESTAMP_STYLES[style] or style or "f"
+    if not tostring(style):find("^[tTdDfFRsS]$") then
+        error("timestampTag: unknown style '" .. tostring(style) .. "', use one of t T d D f F R", 2)
+    end
+    return "<t:" .. string.format("%.0f", ts) .. ":" .. style .. ">"
 end
 
 -- Custom emoji markdown for message content: <:name:id> (or <a:name:id>)
 function disFlip.emojiTag(name, id, animated)
     return "<" .. (animated and "a" or "") .. ":" .. name .. ":" .. tostring(id) .. ">"
+end
+
+-- Parse "<:name:id>", "<a:name:id>" or "name:id". Returns { name, id, animated } or
+-- nil for a plain unicode emoji.
+function disFlip.parseEmoji(s)
+    s = tostring(s or "")
+    local anim, name, eid = s:match("^<(a?):([%w_]+):(%d+)>$")
+    if not name then
+        name, eid = s:match("^([%w_]+):(%d+)$")
+        anim = ""
+    end
+    if not name then return nil end
+    return { name = name, id = eid, animated = anim == "a" }
+end
+
+-- What the reaction endpoints want: the unicode emoji itself or "name:id".
+-- Accepts <:name:id> (copied from message content) as well.
+local function reactionEmoji(emoji)
+    if emoji == nil or tostring(emoji) == "" then error("an emoji is required", 3) end
+    local e = disFlip.parseEmoji(emoji)
+    if e then return e.name .. ":" .. e.id end
+    return tostring(emoji)
+end
+
+-- Ids mentioned in a text: { users = {...}, roles = {...}, channels = {...}, everyone = bool }
+function disFlip.parseMentions(text)
+    text = tostring(text or "")
+    local out = { users = {}, roles = {}, channels = {}, everyone = false }
+    for id_ in text:gmatch("<@!?(%d+)>") do out.users[#out.users + 1] = id_ end
+    for id_ in text:gmatch("<@&(%d+)>") do out.roles[#out.roles + 1] = id_ end
+    for id_ in text:gmatch("<#(%d+)>") do out.channels[#out.channels + 1] = id_ end
+    out.everyone = text:find("@everyone", 1, true) ~= nil or text:find("@here", 1, true) ~= nil
+    return out
+end
+
+local ZWSP = "\226\128\139" -- U+200B zero width space
+
+-- Make a text harmless: @everyone / @here and <@user>, <@&role> mentions no longer
+-- ping anybody (a zero width space is inserted after the "@"). Use it for text
+-- that comes from players. Pass opts { users = false } / { roles = false } /
+-- { everyone = false } to leave one kind alone.
+function disFlip.escapeMentions(text, opts)
+    text = tostring(text == nil and "" or text)
+    opts = opts or {}
+    if opts.everyone ~= false then
+        text = text:gsub("@(everyone)", "@" .. ZWSP .. "%1"):gsub("@(here)", "@" .. ZWSP .. "%1")
+    end
+    if opts.roles ~= false then text = text:gsub("<@&", "<@" .. ZWSP .. "&") end
+    if opts.users ~= false then text = text:gsub("<@(!?%d)", "<@" .. ZWSP .. "%1") end
+    return text
+end
+
+-- Escape markdown so the text is shown literally: * _ ~ ` | > \ [ ] ( ) and a
+-- heading / list / quote marker at the start of a line. opts.links = false keeps [] ().
+function disFlip.escapeMarkdown(text, opts)
+    text = tostring(text == nil and "" or text)
+    opts = opts or {}
+    text = text:gsub("[\\%*_~`|>]", "\\%0")
+    if opts.links ~= false then text = text:gsub("[%[%]%(%)]", "\\%0") end
+    -- "# title", "- item", "+ item", "1. item" at a line start
+    text = text:gsub("^([#%-%+]+) ", "\\%1 "):gsub("\n([#%-%+]+) ", "\n\\%1 ")
+    text = text:gsub("^(%d+)%. ", "%1\\. "):gsub("\n(%d+)%. ", "\n%1\\. ")
+    return text
+end
+
+-- Text from a player, safe to put into a message: markdown and mentions escaped.
+function disFlip.safeText(text)
+    return disFlip.escapeMentions(disFlip.escapeMarkdown(text))
+end
+
+function disFlip.bold(s) return "**" .. tostring(s) .. "**" end
+function disFlip.italic(s) return "*" .. tostring(s) .. "*" end
+function disFlip.underline(s) return "__" .. tostring(s) .. "__" end
+function disFlip.strike(s) return "~~" .. tostring(s) .. "~~" end
+function disFlip.spoiler(s) return "||" .. tostring(s) .. "||" end
+function disFlip.quote(s) return (tostring(s):gsub("^", "> "):gsub("\n", "\n> ")) end
+function disFlip.inlineCode(s)
+    s = tostring(s)
+    -- a backtick inside needs a longer fence
+    return s:find("`", 1, true) and ("`` " .. s .. " ``") or ("`" .. s .. "`")
+end
+-- Code block; a ``` inside the text cannot close the block early.
+function disFlip.codeBlock(s, lang)
+    s = tostring(s):gsub("```", "`" .. ZWSP .. "``")
+    return "```" .. (lang or "") .. "\n" .. s .. "\n```"
+end
+-- Masked link. The url is wrapped in <> so no embed is created when preview = false.
+function disFlip.hyperlink(text, url, preview)
+    return "[" .. tostring(text) .. "](" .. (preview and tostring(url) or ("<" .. tostring(url) .. ">")) .. ")"
 end
 
 local function isoTime(ts)
@@ -1349,24 +1452,24 @@ end
 -- emoji: a unicode emoji ("👍") or "name:id" for custom emoji
 function disFlip.addReaction(token, channel, message, emoji, callback)
     simple("Add reaction", token, "PUT",
-        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), "@me"), nil, callback)
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(reactionEmoji(emoji)), "@me"), nil, callback)
 end
 
 -- Remove the bot's own reaction
 function disFlip.removeReaction(token, channel, message, emoji, callback)
     simple("Remove reaction", token, "DELETE",
-        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), "@me"), nil, callback)
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(reactionEmoji(emoji)), "@me"), nil, callback)
 end
 
 function disFlip.removeUserReaction(token, channel, message, emoji, user, callback)
     simple("Remove user reaction", token, "DELETE",
-        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji), user), nil, callback)
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(reactionEmoji(emoji)), user), nil, callback)
 end
 
 function disFlip.removeAllReactions(token, channel, message, emoji, callback)
     if type(emoji) == "function" then callback, emoji = emoji, nil end
     local p = path("channels", channel, "messages", message, "reactions")
-    if emoji then p = p .. "/" .. disFlip.urlEncode(emoji) end
+    if emoji then p = p .. "/" .. disFlip.urlEncode(reactionEmoji(emoji)) end
     simple("Remove reactions", token, "DELETE", p, nil, callback)
 end
 
@@ -1375,7 +1478,7 @@ function disFlip.getReactions(token, channel, message, emoji, opts, callback)
     if type(opts) == "function" then callback, opts = opts, nil end
     opts = opts or {}
     simple("Get reactions", token, "GET",
-        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(emoji)), nil, callback,
+        path("channels", channel, "messages", message, "reactions", disFlip.urlEncode(reactionEmoji(emoji))), nil, callback,
         { query = { limit = opts.limit, after = opts.after } })
 end
 
