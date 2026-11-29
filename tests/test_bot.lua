@@ -408,3 +408,139 @@ test("Guild view shares the router and gateway", function()
     eq(T.lastBody().data.content, "view")
     eq(view.con, bot.con)
 end)
+
+----------------------------------------------------------------------
+-- review fixes: hook ids, initWss twice, command namespaces, SlashCommand extra
+----------------------------------------------------------------------
+
+local function fire(ws, name, data, seq)
+    ws:_recv({ op = 0, t = name, s = seq or 1, d = data or {} })
+end
+
+test("AddHook ids stay unique after RemoveHook (before initWss)", function()
+    local d, bot = newBot("G1")
+    local hits = {}
+    local a = bot:AddHook("MESSAGE_CREATE", function() hits[#hits + 1] = "A" end)
+    local b = bot:AddHook("MESSAGE_CREATE", function() hits[#hits + 1] = "B" end)
+    ok(bot:RemoveHook("MESSAGE_CREATE", a))
+    local c = bot:AddHook("MESSAGE_CREATE", function() hits[#hits + 1] = "C" end)
+    ok(a ~= b and b ~= c and a ~= c, "three different ids")
+    bot:initWss(1)
+    fire(mock.ws.last(), "MESSAGE_CREATE")
+    eq(hits, { "B", "C" })
+end)
+
+test("a second initWss keeps every hook, also those added after the first", function()
+    local d, bot = newBot("G1")
+    local early, late = 0, 0
+    bot:AddHook("E", function() early = early + 1 end)
+    bot:initWss(1)
+    bot:AddHook("E", function() late = late + 1 end)
+    fire(mock.ws.last(), "E")
+    eq({ early, late }, { 1, 1 })
+    bot:initWss(1)
+    fire(mock.ws.last(), "E")
+    eq({ early, late }, { 2, 2 }, "both hooks moved to the new gateway")
+end)
+
+test("RemoveHook after initWss also survives a second initWss", function()
+    local d, bot = newBot("G1")
+    bot:initWss(1)
+    local n = 0
+    local id = bot:AddHook("E", function() n = n + 1 end)
+    ok(bot:RemoveHook("E", id))
+    bot:initWss(1)
+    fire(mock.ws.last(), "E")
+    eq(n, 0)
+end)
+
+test("AddHook with an explicit id replaces the hook with that id", function()
+    local d, bot = newBot("G1")
+    local seen = {}
+    bot:AddHook("E", "mine", function() seen[#seen + 1] = 1 end)
+    bot:AddHook("E", "mine", function() seen[#seen + 1] = 2 end)
+    bot:initWss(1)
+    fire(mock.ws.last(), "E")
+    eq(seen, { 2 })
+end)
+
+test("a failed second initWss does not leave a dead gateway behind", function()
+    local d, bot = newBot("G1")
+    bot:initWss(1)
+    -- simulate "gateway cannot start": startGateway returns nil
+    local orig = disFlip.startGateway
+    disFlip.startGateway = function() return nil end
+    eq(bot:initWss(1), nil)
+    disFlip.startGateway = orig
+    eq(bot.con, nil)
+    T.throws(function() bot:WaitFor("X", nil, 1, function() end) end, "initWss")
+end)
+
+test("slash, user and message commands with one name coexist", function()
+    local d, bot = newBot("G1")
+    local ran = {}
+    bot:SlashCommand("info", "Info", function() ran[#ran + 1] = "slash" end)
+    bot:UserCommand("info", function() ran[#ran + 1] = "user" end)
+    bot:MessageCommand("info", function() ran[#ran + 1] = "message" end)
+    bot:SyncCommands()
+    local put = mock.http.log[#mock.http.log]
+    eq(#put.json, 3, "all three definitions are synced")
+    eq({ put.json[1].type, put.json[2].type, put.json[3].type }, { 1, 2, 3 })
+    bot:initWss(1)
+    local ws = mock.ws.last()
+    local function interaction(kind)
+        return { id = "I" .. kind, token = "T", application_id = "APP1", type = 2,
+            data = { id = "C", name = "info", type = kind, target_id = "1" } }
+    end
+    for kind = 1, 3 do fire(ws, "INTERACTION_CREATE", interaction(kind), kind) end
+    eq(ran, { "slash", "user", "message" })
+end)
+
+test("UserCommand and MessageCommand with the same name do not share a handler", function()
+    local d, bot = newBot("G1")
+    local ran = {}
+    bot:UserCommand("Info", function() ran[#ran + 1] = "user" end)
+    bot:MessageCommand("Info", function() ran[#ran + 1] = "message" end)
+    bot:initWss(1)
+    local ws = mock.ws.last()
+    fire(ws, "INTERACTION_CREATE", { id = "1", token = "T", application_id = "APP1", type = 2, data = { name = "Info", type = 3 } }, 1)
+    fire(ws, "INTERACTION_CREATE", { id = "2", token = "T", application_id = "APP1", type = 2, data = { name = "Info", type = 2 } }, 2)
+    eq(ran, { "message", "user" })
+end)
+
+test("a slash command is not run by a user command of the same name without handler", function()
+    local d, bot = newBot("G1")
+    local ran = 0
+    bot:SlashCommand("info", "Info", function() ran = ran + 1 end)
+    bot:initWss(1)
+    fire(mock.ws.last(), "INTERACTION_CREATE", { id = "1", token = "T", application_id = "APP1", type = 2, data = { name = "info", type = 2 } })
+    eq(ran, 0)
+end)
+
+test("SlashCommand without options but with extra applies the extra", function()
+    local d, bot = newBot("G1")
+    local def = bot:SlashCommand("ban", "Ban", function() end, { default_member_permissions = d.permissions.BAN_MEMBERS, nsfw = true })
+    eq(def.default_member_permissions, "4")
+    eq(def.nsfw, true)
+    eq(def.options, nil)
+    local def2 = bot:SlashCommand("kick", "Kick", { d.option("user", "who", "Who", { required = true }) }, function() end, { nsfw = true })
+    eq(def2.nsfw, true)
+    eq(#def2.options, 1)
+end)
+
+test("SyncCommands orders definitions by name then type", function()
+    local d, bot = newBot("G1")
+    bot:SlashCommand("b", "B", function() end)
+    bot:UserCommand("a", function() end)
+    bot:SlashCommand("a", "A", function() end)
+    bot:SyncCommands()
+    local put = mock.http.log[#mock.http.log]
+    eq({ put.json[1].name, put.json[1].type, put.json[2].name, put.json[2].type, put.json[3].name }, { "a", 1, "a", 2, "b" })
+end)
+
+test("dsBot Auth callback gets the final result", function()
+    local d, bot = newBot("G1")
+    local res
+    eq(bot:Auth(function(ok) res = ok end), true)
+    eq(res, true)
+end)

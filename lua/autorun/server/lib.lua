@@ -3057,6 +3057,10 @@ function Router:command(key, fn) addHandler(self.commands, key, fn); return self
 -- Component handler. key: exact custom_id, "prefix*" or a matcher function.
 function Router:component(key, fn) addHandler(self.components, key, fn); return self end
 function Router:modal(key, fn) addHandler(self.modals, key, fn); return self end
+-- Right click menu commands live in their own namespace: a slash command, a user command
+-- and a message command may have the same name.
+function Router:userCommand(name, fn) addHandler(self.commands, "user:" .. tostring(name), fn); return self end
+function Router:messageCommand(name, fn) addHandler(self.commands, "message:" .. tostring(name), fn); return self end
 -- Autocomplete handler for a command path
 function Router:autocomplete(key, fn) addHandler(self.autocompletes, key, fn); return self end
 
@@ -3071,7 +3075,13 @@ function Router:handle(interaction)
     local ctx = disFlip.newContext(self.token, interaction)
     local fn
     if interaction.type == IT.APPLICATION_COMMAND then
-        fn = findHandler(self.commands, ctx:CommandPath()) or findHandler(self.commands, ctx.name)
+        if ctx.commandType == 2 then
+            fn = findHandler(self.commands, "user:" .. tostring(ctx.name))
+        elseif ctx.commandType == 3 then
+            fn = findHandler(self.commands, "message:" .. tostring(ctx.name))
+        else
+            fn = findHandler(self.commands, ctx:CommandPath()) or findHandler(self.commands, ctx.name)
+        end
     elseif interaction.type == IT.MESSAGE_COMPONENT then
         fn = findHandler(self.components, ctx.customId)
     elseif interaction.type == IT.AUTOCOMPLETE then

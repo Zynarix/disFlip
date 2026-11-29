@@ -223,14 +223,21 @@ end
 --   cache         keep guilds, channels, roles and members up to date (bot.con.cache)
 --   syncCommands  register the commands defined with SlashCommand when the bot is ready
 --                 (true: global, a guild id: only that guild)
+--
+-- Calling it again replaces the connection: the old gateway is closed and every hook
+-- added with bot:AddHook (before or after the first initWss) is registered on the new
+-- one. Hooks added directly with bot.con:AddHook belong to the old connection and are lost.
 function dsBot:initWss(intents, opts)
     opts = opts or {}
-    if self.con then self.con:close() end
+    if self.con then
+        self.con:close()
+        self.con = nil -- never keep a closed gateway around, even if the new one cannot start
+    end
     local con = disFlip.startGateway(self.p__token, intents, opts)
     if not con then return nil end
     self.con = con
 
-    -- hooks added before the connection existed
+    -- every hook added through the bot, also those added after an earlier initWss
     for _, h in ipairs(self.p__hooks) do con:AddHook(h.event, h.id, h.fn) end
 
     self:_router():attach(con)
@@ -248,16 +255,25 @@ end
 
 -- Add a handler for a gateway event. Several handlers per event are allowed.
 -- Returns an id for RemoveHook. May be called before initWss.
+-- Hooks are remembered by the bot so they survive a second initWss.
+local hookSeq = 0
+
 function dsBot:AddHook(name, a, b)
     local id, fn = a, b
     if type(a) == "function" then fn, id = a, nil end
-    if self.con then
-        -- an anonymous hook must not be passed as (name, nil, fn): nil would count as an id
-        if id == nil then return self.con:AddHook(name, fn) end
-        return self.con:AddHook(name, id, fn)
+    if type(fn) ~= "function" then error("AddHook needs a function", 2) end
+    local hid = id
+    if hid == nil then
+        -- a counter that only goes up: the id of a removed hook is never issued again
+        hookSeq = hookSeq + 1
+        hid = "bot" .. hookSeq .. ":" .. tostring(name)
     end
-    local hid = id or ("pre" .. tostring(#self.p__hooks + 1) .. name)
-    table.insert(self.p__hooks, { event = name, id = hid, fn = fn })
+    local found
+    for _, h in ipairs(self.p__hooks) do
+        if h.event == name and h.id == hid then h.fn, found = fn, true end
+    end
+    if not found then table.insert(self.p__hooks, { event = name, id = hid, fn = fn }) end
+    if self.con then self.con:AddHook(name, hid, fn) end
     return hid
 end
 
@@ -319,6 +335,10 @@ end
 
 function dsBot:_router() return self.p__router end
 
+-- Discord keeps command names unique per type (a slash, a user and a message command may
+-- share a name), so definitions are stored per type + name.
+local function commandKey(kind, name) return tostring(kind) .. ":" .. tostring(name) end
+
 -- Router settings: bot:Router().autoDefer = false, bot:Router().errorReply = "oops"
 function dsBot:Router() return self:_router() end
 
@@ -329,9 +349,12 @@ function dsBot:Router() return self:_router() end
 -- The definition is sent to Discord by bot:SyncCommands() (or initWss's syncCommands option).
 -- extra: default_member_permissions, contexts, ... (see disFlip.slashCommand)
 function dsBot:SlashCommand(name, description, options, handler, extra)
-    if type(options) == "function" then handler, options = options, nil end
+    if type(options) == "function" then
+        -- options left out: SlashCommand(name, description, handler, extra?)
+        options, handler, extra = nil, options, handler
+    end
     local def = disFlip.slashCommand(name, description, options, extra)
-    self.commandDefs[name] = def
+    self.commandDefs[commandKey(1, name)] = def
     if handler then self:_router():command(name, handler) end
     return def
 end
@@ -344,13 +367,13 @@ function dsBot:Command(path, handler)
 end
 
 function dsBot:UserCommand(name, handler, extra)
-    self.commandDefs[name] = disFlip.userCommand(name, extra)
-    self:_router():command(name, handler)
+    self.commandDefs[commandKey(2, name)] = disFlip.userCommand(name, extra)
+    self:_router():userCommand(name, handler)
 end
 
 function dsBot:MessageCommand(name, handler, extra)
-    self.commandDefs["message:" .. name] = disFlip.messageCommand(name, extra)
-    self:_router():command(name, handler)
+    self.commandDefs[commandKey(3, name)] = disFlip.messageCommand(name, extra)
+    self:_router():messageCommand(name, handler)
 end
 
 -- custom_id handlers: exact id, "prefix*" or a function(custom_id) -> bool
@@ -363,10 +386,12 @@ function dsBot:OnAutocomplete(command, handler) self:_router():autocomplete(comm
 -- callback(success, commands, status)
 function dsBot:SyncCommands(guild, callback)
     if type(guild) == "function" then callback, guild = guild, nil end
-    local list, names = {}, {}
-    for key in pairs(self.commandDefs) do names[#names + 1] = key end
-    table.sort(names)
-    for _, key in ipairs(names) do list[#list + 1] = self.commandDefs[key] end
+    local list = {}
+    for _, def in pairs(self.commandDefs) do list[#list + 1] = def end
+    table.sort(list, function(a, b)
+        if a.name ~= b.name then return a.name < b.name end
+        return (a.type or 1) < (b.type or 1)
+    end)
     disFlip.registerCommands(self.p__token, self.applicationId, list, guild, function(ok, data, status, headers)
         if not ok and not callback then
             print("[DisFlip] SyncCommands failed: HTTP " .. tostring(status) .. " " .. disFlip.json.encode(data))
