@@ -40,6 +40,190 @@ disFlip.maxQueueSize = 1000
 disFlip.deprecationWarnings = true
 
 ----------------------------------------------------------------------
+-- Constants
+-- Plain tables, change them if Discord does. Nothing here talks to the network.
+----------------------------------------------------------------------
+
+disFlip.channelTypes = {
+    GUILD_TEXT = 0,
+    DM = 1,
+    GUILD_VOICE = 2,
+    GROUP_DM = 3,
+    GUILD_CATEGORY = 4,
+    GUILD_ANNOUNCEMENT = 5,
+    ANNOUNCEMENT_THREAD = 10,
+    PUBLIC_THREAD = 11,
+    PRIVATE_THREAD = 12,
+    GUILD_STAGE_VOICE = 13,
+    GUILD_DIRECTORY = 14,
+    GUILD_FORUM = 15,
+    GUILD_MEDIA = 16
+}
+
+-- Permission bits. They stay below 2^53, so they are exact as Lua doubles.
+-- The REST API wants them as decimal strings: use disFlip.permissionString().
+disFlip.permissions = {
+    CREATE_INSTANT_INVITE = 2 ^ 0,
+    KICK_MEMBERS = 2 ^ 1,
+    BAN_MEMBERS = 2 ^ 2,
+    ADMINISTRATOR = 2 ^ 3,
+    MANAGE_CHANNELS = 2 ^ 4,
+    MANAGE_GUILD = 2 ^ 5,
+    ADD_REACTIONS = 2 ^ 6,
+    VIEW_AUDIT_LOG = 2 ^ 7,
+    PRIORITY_SPEAKER = 2 ^ 8,
+    STREAM = 2 ^ 9,
+    VIEW_CHANNEL = 2 ^ 10,
+    SEND_MESSAGES = 2 ^ 11,
+    SEND_TTS_MESSAGES = 2 ^ 12,
+    MANAGE_MESSAGES = 2 ^ 13,
+    EMBED_LINKS = 2 ^ 14,
+    ATTACH_FILES = 2 ^ 15,
+    READ_MESSAGE_HISTORY = 2 ^ 16,
+    MENTION_EVERYONE = 2 ^ 17,
+    USE_EXTERNAL_EMOJIS = 2 ^ 18,
+    VIEW_GUILD_INSIGHTS = 2 ^ 19,
+    CONNECT = 2 ^ 20,
+    SPEAK = 2 ^ 21,
+    MUTE_MEMBERS = 2 ^ 22,
+    DEAFEN_MEMBERS = 2 ^ 23,
+    MOVE_MEMBERS = 2 ^ 24,
+    USE_VAD = 2 ^ 25,
+    CHANGE_NICKNAME = 2 ^ 26,
+    MANAGE_NICKNAMES = 2 ^ 27,
+    MANAGE_ROLES = 2 ^ 28,
+    MANAGE_WEBHOOKS = 2 ^ 29,
+    MANAGE_GUILD_EXPRESSIONS = 2 ^ 30,
+    USE_APPLICATION_COMMANDS = 2 ^ 31,
+    REQUEST_TO_SPEAK = 2 ^ 32,
+    MANAGE_EVENTS = 2 ^ 33,
+    MANAGE_THREADS = 2 ^ 34,
+    CREATE_PUBLIC_THREADS = 2 ^ 35,
+    CREATE_PRIVATE_THREADS = 2 ^ 36,
+    USE_EXTERNAL_STICKERS = 2 ^ 37,
+    SEND_MESSAGES_IN_THREADS = 2 ^ 38,
+    USE_EMBEDDED_ACTIVITIES = 2 ^ 39,
+    MODERATE_MEMBERS = 2 ^ 40,
+    VIEW_CREATOR_MONETIZATION_ANALYTICS = 2 ^ 41,
+    USE_SOUNDBOARD = 2 ^ 42,
+    CREATE_GUILD_EXPRESSIONS = 2 ^ 43,
+    CREATE_EVENTS = 2 ^ 44,
+    USE_EXTERNAL_SOUNDS = 2 ^ 45,
+    SEND_VOICE_MESSAGES = 2 ^ 46,
+    SET_VOICE_CHANNEL_STATUS = 2 ^ 48,
+    SEND_POLLS = 2 ^ 49,
+    USE_EXTERNAL_APPS = 2 ^ 50,
+    PIN_MESSAGES = 2 ^ 51,
+    BYPASS_SLOWMODE = 2 ^ 52
+}
+
+-- Discord limits for message payloads. Plain numbers, change them if Discord does.
+disFlip.limits = {
+    content = 2000,
+    embeds = 10,
+    embedTotal = 6000,       -- characters over all embeds of one message
+    embedTitle = 256, embedDescription = 4096, embedFields = 25, embedFieldName = 256,
+    embedFieldValue = 1024, embedFooter = 2048, embedAuthor = 256,
+    actionRows = 5,          -- 40 top level components with the IS_COMPONENTS_V2 flag
+    rowButtons = 5,
+    stickers = 3,
+    reason = 512,
+    username = 80,           -- webhook username
+}
+
+-- What to do with a payload that breaks a limit:
+--   "warn"     print a warning once per problem and send it as it is (Discord answers 400)
+--   "truncate" print a warning and cut the content (and embed texts) to fit
+--   "error"    raise an error
+--   "off"      do not check
+disFlip.limitMode = "warn"
+
+disFlip.op = {
+    dispatch = 0,
+    heartbeat = 1,
+    identify = 2,
+    presenceUpdate = 3,
+    voiceUpdate = 4,
+    resume = 6,
+    reconnect = 7,
+    requestGuildMembers = 8,
+    invalidSession = 9,
+    hello = 10,
+    heartbeatAck = 11,
+    unkerr = 4000,
+    unknownOp = 4001,
+    decodeErr = 4002,
+    notAuthenticated = 4003,
+    authFailed = 4004,
+    alreadyAuthenticated = 4005,
+    invalidSeq = 4007,
+    rateLimited = 4008,
+    sessionTimedOut = 4009,
+    invalidShard = 4010,
+    shardingRequired = 4011,
+    invalidAPIVersion = 4012,
+    invalidIntents = 4013,
+    disallowedIntents = 4014
+}
+
+disFlip.intents = {
+    GUILDS = 2^0,
+    GUILD_MEMBERS = 2^1,
+    GUILD_MODERATION = 2^2,
+    GUILD_EXPRESSIONS = 2^3,
+    GUILD_INTEGRATIONS = 2^4,
+    GUILD_WEBHOOKS = 2^5,
+    GUILD_INVITES = 2^6,
+    GUILD_VOICE_STATES = 2^7,
+    GUILD_PRESENCES = 2^8,
+    GUILD_MESSAGES = 2^9,
+    GUILD_MESSAGE_REACTIONS = 2^10,
+    GUILD_MESSAGE_TYPING = 2^11,
+    DIRECT_MESSAGES = 2^12,
+    DIRECT_MESSAGE_REACTIONS = 2^13,
+    DIRECT_MESSAGE_TYPING = 2^14,
+    MESSAGE_CONTENT = 2^15,
+    GUILD_SCHEDULED_EVENTS = 2^16,
+    AUTO_MODERATION_CONFIGURATION = 2^20,
+    AUTO_MODERATION_EXECUTION = 2^21,
+    GUILD_MESSAGE_POLLS = 2^24,
+    DIRECT_MESSAGE_POLLS = 2^25,
+    ALL = 56052435
+}
+
+disFlip.activityTypes = { PLAYING = 0, STREAMING = 1, LISTENING = 2, WATCHING = 3, CUSTOM = 4, COMPETING = 5 }
+
+disFlip.interactionTypes = { PING = 1, APPLICATION_COMMAND = 2, MESSAGE_COMPONENT = 3, AUTOCOMPLETE = 4, MODAL_SUBMIT = 5 }
+
+disFlip.callbackTypes = {
+    PONG = 1,
+    MESSAGE = 4,             -- CHANNEL_MESSAGE_WITH_SOURCE
+    DEFERRED_MESSAGE = 5,    -- "thinking...", edit the answer later
+    DEFERRED_UPDATE = 6,     -- components only: acknowledge, edit the message later
+    UPDATE_MESSAGE = 7,      -- components only: edit the message the component is on
+    AUTOCOMPLETE = 8,
+    MODAL = 9
+}
+
+disFlip.commandTypes = { CHAT_INPUT = 1, USER = 2, MESSAGE = 3 }
+
+disFlip.commandOptionTypes = {
+    SUB_COMMAND = 1, SUB_COMMAND_GROUP = 2, STRING = 3, INTEGER = 4, BOOLEAN = 5, USER = 6,
+    CHANNEL = 7, ROLE = 8, MENTIONABLE = 9, NUMBER = 10, ATTACHMENT = 11
+}
+
+disFlip.componentTypes = {
+    ACTION_ROW = 1, BUTTON = 2, STRING_SELECT = 3, TEXT_INPUT = 4, USER_SELECT = 5, ROLE_SELECT = 6,
+    MENTIONABLE_SELECT = 7, CHANNEL_SELECT = 8, LABEL = 18
+}
+
+disFlip.buttonStyles = { PRIMARY = 1, SECONDARY = 2, SUCCESS = 3, DANGER = 4, LINK = 5 }
+
+disFlip.messageFlags = { SUPPRESS_EMBEDS = 4, EPHEMERAL = 64, SUPPRESS_NOTIFICATIONS = 4096, IS_COMPONENTS_V2 = 32768 }
+
+local CT, OT = disFlip.componentTypes, disFlip.commandOptionTypes
+
+----------------------------------------------------------------------
 -- Small helpers
 ----------------------------------------------------------------------
 
@@ -122,12 +306,22 @@ local function clip(s, max)
     return s
 end
 
-
 local function copy(t)
     local out = {}
     for k, v in pairs(t or {}) do out[k] = v end
     return out
 end
+
+local function strlen(s)
+    -- characters, not bytes
+    return #tostring(s):gsub("[\128-\191]", "")
+end
+
+local function isoTime(ts)
+    return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
+end
+
+disFlip.isoTime = isoTime
 
 ----------------------------------------------------------------------
 -- JSON
@@ -313,7 +507,6 @@ end
 local function bareToken(token)
     return (tostring(token):gsub("^Bot ", ""))
 end
-
 
 ----------------------------------------------------------------------
 -- Request layer: unified callbacks, 429 handling, per-bucket queue
@@ -706,6 +899,12 @@ function disFlip.queueSize()
     return n
 end
 
+----------------------------------------------------------------------
+-- REST
+-- Every helper goes through disFlip.request. The trailing callback is optional:
+-- callback(success, data, status, headers).
+----------------------------------------------------------------------
+
 -- Convenience: GET/POST/... helper with a REST path.
 local function call(token, method, path, body, callback, extra)
     local opts = extra or {}
@@ -714,7 +913,6 @@ local function call(token, method, path, body, callback, extra)
     opts.body = body
     disFlip.request(token, opts, callback)
 end
-
 
 -- REST path from parts. Every part has to be a plain id / name: a missing id or one
 -- with "/", "?" or spaces would silently hit another endpoint, so it is an error.
@@ -752,49 +950,6 @@ local function chain(label, callback)
         log(ok, data, status)
         if callback then callback(ok, data, status, headers) end
     end
-end
-
-
-----------------------------------------------------------------------
--- Legacy API (signatures kept; an optional trailing callback was added)
-----------------------------------------------------------------------
-
--- @ param callback function(success: bool, data: table, status: number)
-function disFlip.auth(token, callback)
-    disFlip.request(token, { blocking = true, path = "/users/@me" }, function(ok, data, status)
-        if not ok then
-            dlog("Auth error: HTTP " .. tostring(status))
-            -- data.error is the legacy error field, keep it filled
-            if data and data.error == nil then data.error = data.message or tostring(status) end
-        end
-        if callback then callback(ok, data, status) end
-    end)
-end
-
--- Discord limits for message payloads. Plain numbers, change them if Discord does.
-disFlip.limits = {
-    content = 2000,
-    embeds = 10,
-    embedTotal = 6000,       -- characters over all embeds of one message
-    embedTitle = 256, embedDescription = 4096, embedFields = 25, embedFieldName = 256,
-    embedFieldValue = 1024, embedFooter = 2048, embedAuthor = 256,
-    actionRows = 5,          -- 40 top level components with the IS_COMPONENTS_V2 flag
-    rowButtons = 5,
-    stickers = 3,
-    reason = 512,
-    username = 80,           -- webhook username
-}
-
--- What to do with a payload that breaks a limit:
---   "warn"     print a warning once per problem and send it as it is (Discord answers 400)
---   "truncate" print a warning and cut the content (and embed texts) to fit
---   "error"    raise an error
---   "off"      do not check
-disFlip.limitMode = "warn"
-
-local function strlen(s)
-    -- characters, not bytes
-    return #tostring(s):gsub("[\128-\191]", "")
 end
 
 local function embedChars(e)
@@ -935,562 +1090,6 @@ function disFlip.splitMessage(text, limit)
     return parts
 end
 
--- @ param channel id MUST be a STRING
--- @ param msg string
--- @ param embed table (one embed, or an array of embeds)
--- @ param callback optional function(success, data, status)
-function disFlip.sendMessage(token, channel, msg, embed, callback)
-    local payload = {}
-    if msg ~= nil then payload.content = tostring(msg) end
-    if embed then
-        if embed[1] ~= nil then payload.embeds = embed else payload.embeds = { embed } end
-    end
-    call(token, "POST", path("channels", channel, "messages"), enforceLimits(payload), chain("Send message", callback))
-end
-
--- @ param title string
--- @ param desc string
--- @ param color int
--- @ param footer string
-function disFlip.formatEmbed(title, desc, color, footer)
-    local embed = {}
-    if title then embed.title = tostring(title) end
-    if desc then embed.description = tostring(desc) end
-    if color then embed.color = tonumber(color) end
-    if footer then embed.footer = { text = tostring(footer) } end
-    embed.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    return embed
-end
-
--- Create channel (text channel; see disFlip.createChannelEx for other types)
-function disFlip.createChannel(token, guild, name, category, access, callback)
-    local body = {
-        name = tostring(name),
-        type = 0,
-        permission_overwrites = access or {}
-    }
-    if category ~= nil then body.parent_id = tostring(category) end
-    call(token, "POST", path("guilds", guild, "channels"), body, chain("Create channel", callback))
-end
-
--- Delete channel
-function disFlip.deleteChannel(token, channel, callback, reason)
-    if type(callback) == "string" then callback, reason = reason, callback end
-    call(token, "DELETE", path("channels", channel), nil, chain("Delete channel", callback), { reason = reason })
-end
-
--- Read messages. The legacy callback gets the plain message list; use
--- disFlip.getMessages for the (success, data, status) style.
--- The request is sent without waiting in the queue, so the returned list is
--- normally complete. If Discord asked us to wait (HTTP 429 / empty bucket) the
--- answer cannot be had synchronously: the returned table is then filled in
--- place as soon as the reply arrives (and the callback is called).
-function disFlip.msgRead(token, channel, callback)
-    local ret = {}
-    disFlip.request(token, {
-        blocking = true,
-        path = path("channels", channel, "messages"),
-        query = { limit = 50 }
-    }, function(ok, data, status)
-        if ok then
-            for i = 1, #data do ret[i] = data[i] end
-            if callback then callback(ret) end
-        else
-            warn("Read messages error: HTTP " .. tostring(status))
-        end
-    end)
-    return ret
-end
-
-----------------------------------------------------------------------
--- Snowflakes (needed by awaitMsg already)
-----------------------------------------------------------------------
-
-local DISCORD_EPOCH = 1420070400000
-
--- Unix timestamp in seconds (float, millisecond precision) of a snowflake.
-function disFlip.snowflakeToTimestamp(id)
-    local n = tonumber(id)
-    if not n then return nil end
-    return (math.floor(n / 4194304) + DISCORD_EPOCH) / 1000
-end
-
--- Smallest snowflake (string) for a Unix timestamp in seconds.
-function disFlip.timestampToSnowflake(ts)
-    local ms = math.floor(ts * 1000) - DISCORD_EPOCH
-    if ms < 0 then ms = 0 end
-    return string.format("%.0f", ms * 4194304)
-end
-
--- Compare two snowflake strings numerically without losing precision.
--- Returns -1, 0 or 1.
-function disFlip.compareSnowflakes(a, b)
-    a, b = tostring(a), tostring(b)
-    if #a ~= #b then return #a < #b and -1 or 1 end
-    if a == b then return 0 end
-    return a < b and -1 or 1
-end
-
--- Await new message (legacy: polling. Prefer bot:WaitFor with the Gateway.)
--- Calls callback(newMessages) once and stops. Returns the timer name, pass it
--- to timer.Remove to cancel.
-function disFlip.awaitMsg(token, chan, callback)
-    deprecated("awaitMsg", "disFlip.awaitMsg is deprecated: it polls the REST API once a second. " ..
-        "Use the gateway instead: gateway:WaitFor(\"MESSAGE_CREATE\", { channel_id = ... }, timeout, callback) " ..
-        "(bot:WaitFor). Set disFlip.deprecationWarnings = false to hide this note.")
-    if type(callback) ~= "function" then error("awaitMsg: the callback must be a function", 2) end
-    local newest
-    local busy = false
-    local name = "disFlipMsgAwait" .. tostring(chan) .. tostring(math.Round(CurTime(), 0)) .. "_" .. tostring(math.random(1, 1e9))
-
-    local function poll()
-        if busy then return end
-        busy = true
-        local query = { limit = 50 }
-        if newest then query.after = newest end
-        disFlip.request(token, { path = path("channels", chan, "messages"), query = query }, function(ok, data, status)
-            busy = false
-            if not ok then
-                warn("Await messages error: HTTP " .. tostring(status))
-                -- missing access / unknown channel / bad token will not fix themselves
-                if status == 401 or status == 403 or status == 404 then timer.Remove(name) end
-                return
-            end
-            if not newest then
-                -- first poll only remembers the newest message already there
-                newest = "0"
-                for _, m in ipairs(data) do
-                    if disFlip.compareSnowflakes(m.id, newest) > 0 then newest = m.id end
-                end
-                return
-            end
-            if #data > 0 then
-                timer.Remove(name)
-                callback(data)
-            end
-        end)
-    end
-
-    poll()
-    -- a poll that never finds anything must not run (and use requests) forever
-    local polls, maxPolls = 0, disFlip.awaitMaxPolls
-    timer.Create(name, 1, 0, function()
-        polls = polls + 1
-        if maxPolls and polls > maxPolls then
-            timer.Remove(name)
-            warn("awaitMsg for channel " .. tostring(chan) .. " gave up after " .. maxPolls .. " polls")
-            return
-        end
-        poll()
-    end)
-    return name
-end
-
--- awaitMsg stops by itself after this many one second polls (nil = never)
-disFlip.awaitMaxPolls = 3600
-
-----------------------------------------------------------------------
--- Guild members (legacy shape) with ?after= pagination
-----------------------------------------------------------------------
-
--- Fetch every member of a guild (1000 per page, ?after=<last id>).
---   opts.limit   page size, 1..1000 (default 1000)
---   opts.after   start after this user id
---   opts.single  fetch one page only
---   opts.maxPages safety limit (default 1000)
---   opts.blocking make the first page blocking (later pages never are)
---   callback(success, members: array, status)
--- Requires the GUILD_MEMBERS privileged intent to be enabled for the bot.
-function disFlip.listGuildMembers(token, guild, opts, callback)
-    if type(opts) == "function" then callback, opts = opts, nil end
-    opts = opts or {}
-    local limit = math.max(1, math.min(1000, opts.limit or 1000))
-    local all, pages = {}, 0
-    local maxPages = opts.maxPages or 1000
-
-    local function page(after)
-        pages = pages + 1
-        disFlip.request(token, {
-            blocking = opts.blocking and pages == 1, -- never chain blocking requests, they freeze the server
-            path = path("guilds", guild, "members"),
-            query = { limit = limit, after = after }
-        }, function(ok, data, status, headers)
-            if not ok then
-                if callback then callback(false, data, status, headers) end
-                return
-            end
-            for _, m in ipairs(data) do all[#all + 1] = m end
-            local last = data[#data]
-            if opts.single or #data < limit or pages >= maxPages or not (last and last.user) then
-                if callback then callback(true, all, status, headers) end
-                return
-            end
-            page(last.user.id)
-        end)
-    end
-
-    page(opts.after)
-end
-
--- Legacy: callback(result) with result[userId] = { username, roles = {names} }
-function disFlip.getGuildMembers(token, guild, callback)
-    disFlip.listGuildMembers(token, guild, { blocking = true }, function(ok, members, status)
-        if not ok then
-            warn("Members error: HTTP " .. tostring(status))
-            return
-        end
-        -- block only when everything fitted into the one (blocking) page
-        local single = #members < 1000
-        disFlip.request(token, { blocking = single, path = path("guilds", guild, "roles") }, function(ok2, roles, status2)
-            if not ok2 then
-                warn("Roles error: HTTP " .. tostring(status2))
-                return
-            end
-            local roleMap = {}
-            for _, role in ipairs(roles) do roleMap[role.id] = role.name end
-
-            local result = {}
-            for _, member in ipairs(members) do
-                local user = member.user
-                if user then
-                    local userRoles = {}
-                    for _, rid in ipairs(member.roles or {}) do
-                        table.insert(userRoles, roleMap[rid] or rid)
-                    end
-                    local name = user.username
-                    -- accounts migrated to the new username system have discriminator "0"
-                    if user.discriminator and user.discriminator ~= "0" and user.discriminator ~= "0000" then
-                        name = name .. "#" .. user.discriminator
-                    end
-                    result[user.id] = { username = name, roles = userRoles }
-                end
-            end
-            if callback then callback(result) end
-        end)
-    end)
-end
-
-----------------------------------------------------------------------
--- Constants and small utilities
-----------------------------------------------------------------------
-
-disFlip.channelTypes = {
-    GUILD_TEXT = 0,
-    DM = 1,
-    GUILD_VOICE = 2,
-    GROUP_DM = 3,
-    GUILD_CATEGORY = 4,
-    GUILD_ANNOUNCEMENT = 5,
-    ANNOUNCEMENT_THREAD = 10,
-    PUBLIC_THREAD = 11,
-    PRIVATE_THREAD = 12,
-    GUILD_STAGE_VOICE = 13,
-    GUILD_DIRECTORY = 14,
-    GUILD_FORUM = 15,
-    GUILD_MEDIA = 16
-}
-
--- Permission bits. They stay below 2^53, so they are exact as Lua doubles.
--- The REST API wants them as decimal strings: use disFlip.permissionString().
-disFlip.permissions = {
-    CREATE_INSTANT_INVITE = 2 ^ 0,
-    KICK_MEMBERS = 2 ^ 1,
-    BAN_MEMBERS = 2 ^ 2,
-    ADMINISTRATOR = 2 ^ 3,
-    MANAGE_CHANNELS = 2 ^ 4,
-    MANAGE_GUILD = 2 ^ 5,
-    ADD_REACTIONS = 2 ^ 6,
-    VIEW_AUDIT_LOG = 2 ^ 7,
-    PRIORITY_SPEAKER = 2 ^ 8,
-    STREAM = 2 ^ 9,
-    VIEW_CHANNEL = 2 ^ 10,
-    SEND_MESSAGES = 2 ^ 11,
-    SEND_TTS_MESSAGES = 2 ^ 12,
-    MANAGE_MESSAGES = 2 ^ 13,
-    EMBED_LINKS = 2 ^ 14,
-    ATTACH_FILES = 2 ^ 15,
-    READ_MESSAGE_HISTORY = 2 ^ 16,
-    MENTION_EVERYONE = 2 ^ 17,
-    USE_EXTERNAL_EMOJIS = 2 ^ 18,
-    VIEW_GUILD_INSIGHTS = 2 ^ 19,
-    CONNECT = 2 ^ 20,
-    SPEAK = 2 ^ 21,
-    MUTE_MEMBERS = 2 ^ 22,
-    DEAFEN_MEMBERS = 2 ^ 23,
-    MOVE_MEMBERS = 2 ^ 24,
-    USE_VAD = 2 ^ 25,
-    CHANGE_NICKNAME = 2 ^ 26,
-    MANAGE_NICKNAMES = 2 ^ 27,
-    MANAGE_ROLES = 2 ^ 28,
-    MANAGE_WEBHOOKS = 2 ^ 29,
-    MANAGE_GUILD_EXPRESSIONS = 2 ^ 30,
-    USE_APPLICATION_COMMANDS = 2 ^ 31,
-    REQUEST_TO_SPEAK = 2 ^ 32,
-    MANAGE_EVENTS = 2 ^ 33,
-    MANAGE_THREADS = 2 ^ 34,
-    CREATE_PUBLIC_THREADS = 2 ^ 35,
-    CREATE_PRIVATE_THREADS = 2 ^ 36,
-    USE_EXTERNAL_STICKERS = 2 ^ 37,
-    SEND_MESSAGES_IN_THREADS = 2 ^ 38,
-    USE_EMBEDDED_ACTIVITIES = 2 ^ 39,
-    MODERATE_MEMBERS = 2 ^ 40,
-    VIEW_CREATOR_MONETIZATION_ANALYTICS = 2 ^ 41,
-    USE_SOUNDBOARD = 2 ^ 42,
-    CREATE_GUILD_EXPRESSIONS = 2 ^ 43,
-    CREATE_EVENTS = 2 ^ 44,
-    USE_EXTERNAL_SOUNDS = 2 ^ 45,
-    SEND_VOICE_MESSAGES = 2 ^ 46,
-    SET_VOICE_CHANNEL_STATUS = 2 ^ 48,
-    SEND_POLLS = 2 ^ 49,
-    USE_EXTERNAL_APPS = 2 ^ 50,
-    PIN_MESSAGES = 2 ^ 51,
-    BYPASS_SLOWMODE = 2 ^ 52
-}
-
--- Add permission flags (numbers or names) into a decimal string for the API.
---   disFlip.permissionString("SEND_MESSAGES", disFlip.permissions.VIEW_CHANNEL)
--- Duplicate flags are counted once (plain "+" would double them).
-function disFlip.permissionString(...)
-    local seen, total = {}, 0
-    for i = 1, select("#", ...) do
-        local p = select(i, ...)
-        if type(p) == "string" and disFlip.permissions[p] then p = disFlip.permissions[p] end
-        p = tonumber(p)
-        if p and not seen[p] then
-            seen[p] = true
-            total = total + p
-        end
-    end
-    return string.format("%.0f", total)
-end
-
--- Does the permission value (number or decimal string) contain the flag?
--- ADMINISTRATOR counts as every permission.
-function disFlip.hasPermission(perms, flag)
-    perms = tonumber(perms) or 0
-    if type(flag) == "string" then flag = disFlip.permissions[flag] end
-    if not flag then return false end
-    local admin = disFlip.permissions.ADMINISTRATOR
-    if math.floor(perms / admin) % 2 == 1 then return true end
-    return math.floor(perms / flag) % 2 == 1
-end
-
--- Permission overwrite entry for createChannel / editChannel.
---   kind: "role" or "member" (also accepts 0 / 1)
---   allow, deny: number, name, or table of numbers/names
-function disFlip.permissionOverwrite(id, kind, allow, deny)
-    local function pack(v)
-        if v == nil then return "0" end
-        if type(v) == "table" then return disFlip.permissionString(unpack(v)) end
-        return disFlip.permissionString(v)
-    end
-    local t = kind
-    if kind == "role" then t = 0 elseif kind == "member" or kind == "user" then t = 1 end
-    return { id = tostring(id), type = t, allow = pack(allow), deny = pack(deny) }
-end
-
-function disFlip.mentionUser(id) return "<@" .. tostring(id) .. ">" end
-function disFlip.mentionRole(id) return "<@&" .. tostring(id) .. ">" end
-function disFlip.mentionChannel(id) return "<#" .. tostring(id) .. ">" end
-
--- Discord timestamp markdown. ts: unix time in seconds. style: t T d D f F R s S
--- (default f) or a name: shortTime, longTime, shortDate, longDate, shortDateTime
--- (default), longDateTime, relative. Invalid input raises an error.
-local TIMESTAMP_STYLES = {
-    shortTime = "t", longTime = "T", shortDate = "d", longDate = "D",
-    shortDateTime = "f", longDateTime = "F", relative = "R"
-}
-function disFlip.timestampTag(ts, style)
-    ts = tonumber(ts)
-    if not ts or ts ~= ts or ts == math.huge or ts == -math.huge then
-        error("timestampTag: ts must be a unix time in seconds, got " .. tostring(ts), 2)
-    end
-    style = TIMESTAMP_STYLES[style] or style or "f"
-    if not tostring(style):find("^[tTdDfFRsS]$") then
-        error("timestampTag: unknown style '" .. tostring(style) .. "', use one of t T d D f F R", 2)
-    end
-    return "<t:" .. string.format("%.0f", ts) .. ":" .. style .. ">"
-end
-
--- Custom emoji markdown for message content: <:name:id> (or <a:name:id>)
-function disFlip.emojiTag(name, id, animated)
-    return "<" .. (animated and "a" or "") .. ":" .. name .. ":" .. tostring(id) .. ">"
-end
-
--- Parse "<:name:id>", "<a:name:id>" or "name:id". Returns { name, id, animated } or
--- nil for a plain unicode emoji.
-function disFlip.parseEmoji(s)
-    s = tostring(s or "")
-    local anim, name, eid = s:match("^<(a?):([%w_]+):(%d+)>$")
-    if not name then
-        name, eid = s:match("^([%w_]+):(%d+)$")
-        anim = ""
-    end
-    if not name then return nil end
-    return { name = name, id = eid, animated = anim == "a" }
-end
-
--- What the reaction endpoints want: the unicode emoji itself or "name:id".
--- Accepts <:name:id> (copied from message content) as well.
-local function reactionEmoji(emoji)
-    if emoji == nil or tostring(emoji) == "" then error("an emoji is required", 3) end
-    local e = disFlip.parseEmoji(emoji)
-    if e then return e.name .. ":" .. e.id end
-    return tostring(emoji)
-end
-
--- Ids mentioned in a text: { users = {...}, roles = {...}, channels = {...}, everyone = bool }
-function disFlip.parseMentions(text)
-    text = tostring(text or "")
-    local out = { users = {}, roles = {}, channels = {}, everyone = false }
-    for id_ in text:gmatch("<@!?(%d+)>") do out.users[#out.users + 1] = id_ end
-    for id_ in text:gmatch("<@&(%d+)>") do out.roles[#out.roles + 1] = id_ end
-    for id_ in text:gmatch("<#(%d+)>") do out.channels[#out.channels + 1] = id_ end
-    out.everyone = text:find("@everyone", 1, true) ~= nil or text:find("@here", 1, true) ~= nil
-    return out
-end
-
-local ZWSP = "\226\128\139" -- U+200B zero width space
-
--- Make a text harmless: @everyone / @here and <@user>, <@&role> mentions no longer
--- ping anybody (a zero width space is inserted after the "@"). Use it for text
--- that comes from players. Pass opts { users = false } / { roles = false } /
--- { everyone = false } to leave one kind alone.
-function disFlip.escapeMentions(text, opts)
-    text = tostring(text == nil and "" or text)
-    opts = opts or {}
-    if opts.everyone ~= false then
-        text = text:gsub("@(everyone)", "@" .. ZWSP .. "%1"):gsub("@(here)", "@" .. ZWSP .. "%1")
-    end
-    if opts.roles ~= false then text = text:gsub("<@&", "<@" .. ZWSP .. "&") end
-    if opts.users ~= false then text = text:gsub("<@(!?%d)", "<@" .. ZWSP .. "%1") end
-    return text
-end
-
--- Escape markdown so the text is shown literally: * _ ~ ` | > \ [ ] ( ) and a
--- heading / list / quote marker at the start of a line. opts.links = false keeps [] ().
-function disFlip.escapeMarkdown(text, opts)
-    text = tostring(text == nil and "" or text)
-    opts = opts or {}
-    text = text:gsub("[\\%*_~`|>]", "\\%0")
-    if opts.links ~= false then text = text:gsub("[%[%]%(%)]", "\\%0") end
-    -- "# title", "- item", "+ item", "1. item" at a line start
-    text = text:gsub("^([#%-%+]+) ", "\\%1 "):gsub("\n([#%-%+]+) ", "\n\\%1 ")
-    text = text:gsub("^(%d+)%. ", "%1\\. "):gsub("\n(%d+)%. ", "\n%1\\. ")
-    return text
-end
-
--- Text from a player, safe to put into a message: markdown and mentions escaped.
-function disFlip.safeText(text)
-    return disFlip.escapeMentions(disFlip.escapeMarkdown(text))
-end
-
-function disFlip.bold(s) return "**" .. tostring(s) .. "**" end
-function disFlip.italic(s) return "*" .. tostring(s) .. "*" end
-function disFlip.underline(s) return "__" .. tostring(s) .. "__" end
-function disFlip.strike(s) return "~~" .. tostring(s) .. "~~" end
-function disFlip.spoiler(s) return "||" .. tostring(s) .. "||" end
-function disFlip.quote(s) return (tostring(s):gsub("^", "> "):gsub("\n", "\n> ")) end
-function disFlip.inlineCode(s)
-    s = tostring(s)
-    -- a backtick inside needs a longer fence
-    return s:find("`", 1, true) and ("`` " .. s .. " ``") or ("`" .. s .. "`")
-end
--- Code block; a ``` inside the text cannot close the block early.
-function disFlip.codeBlock(s, lang)
-    s = tostring(s):gsub("```", "`" .. ZWSP .. "``")
-    return "```" .. (lang or "") .. "\n" .. s .. "\n```"
-end
--- Masked link. The url is wrapped in <> so no embed is created when preview = false.
-function disFlip.hyperlink(text, url, preview)
-    return "[" .. tostring(text) .. "](" .. (preview and tostring(url) or ("<" .. tostring(url) .. ">")) .. ")"
-end
-
-local function isoTime(ts)
-    return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
-end
-
-disFlip.isoTime = isoTime
-
--- Colour as a number: disFlip.color(255, 0, 0), disFlip.color("#ff0000"), disFlip.color(0xff0000)
-function disFlip.color(r, g, b)
-    if g == nil then
-        if type(r) == "string" then
-            local hex = r:gsub("^#", ""):gsub("^0[xX]", "")
-            return tonumber(hex, 16) or 0
-        end
-        return tonumber(r) or 0
-    end
-    return math.floor(r) * 65536 + math.floor(g) * 256 + math.floor(b)
-end
-
-----------------------------------------------------------------------
--- Embed builder
---   local e = disFlip.embed():setTitle("Hi"):addField("a", "b", true)
--- The builder is the embed table itself, it can be passed anywhere an embed
--- is accepted (sendMessage, payload.embeds = { e1, e2 }). formatEmbed stays.
-----------------------------------------------------------------------
-
-local EMBED_LIMITS = { title = 256, description = 4096, footer = 2048, author = 256, fieldName = 256, fieldValue = 1024, fields = 25, total = 6000 }
-disFlip.embedLimits = EMBED_LIMITS
-
-local EmbedMT = {}
-EmbedMT.__index = EmbedMT
-EmbedMT.__jsontype = "object"
-
-function EmbedMT:setTitle(t) self.title = clip(t, EMBED_LIMITS.title); return self end
-function EmbedMT:setDescription(t) self.description = clip(t, EMBED_LIMITS.description); return self end
-function EmbedMT:setUrl(u) self.url = tostring(u); return self end
-function EmbedMT:setColor(c, g, b) self.color = disFlip.color(c, g, b); return self end
--- ts: unix time in seconds, default now
-function EmbedMT:setTimestamp(ts) self.timestamp = isoTime(ts or os.time()); return self end
-function EmbedMT:setFooter(text, iconUrl)
-    self.footer = { text = clip(text, EMBED_LIMITS.footer), icon_url = iconUrl }
-    return self
-end
-function EmbedMT:setAuthor(name, url, iconUrl)
-    self.author = { name = clip(name, EMBED_LIMITS.author), url = url, icon_url = iconUrl }
-    return self
-end
-function EmbedMT:setThumbnail(url) self.thumbnail = { url = tostring(url) }; return self end
-function EmbedMT:setImage(url) self.image = { url = tostring(url) }; return self end
-function EmbedMT:addField(name, value, inline)
-    self.fields = self.fields or {}
-    if #self.fields >= EMBED_LIMITS.fields then
-        error("an embed can have at most " .. EMBED_LIMITS.fields .. " fields", 2)
-    end
-    self.fields[#self.fields + 1] = {
-        name = clip(name, EMBED_LIMITS.fieldName),
-        value = clip(value, EMBED_LIMITS.fieldValue),
-        inline = inline and true or false
-    }
-    return self
-end
-
--- Number of characters Discord counts against the 6000 limit
-function EmbedMT:length()
-    local n = 0
-    local function add(s) if s then n = n + #clip(s, 1e9):gsub("[\128-\191]", "") end end
-    add(self.title); add(self.description)
-    if self.footer then add(self.footer.text) end
-    if self.author then add(self.author.name) end
-    for _, f in ipairs(self.fields or {}) do add(f.name); add(f.value) end
-    return n
-end
-
--- Plain table copy (no methods), e.g. for util.TableToJSON
-function EmbedMT:build()
-    local out = {}
-    for k, v in pairs(self) do out[k] = v end
-    return out
-end
-
-function disFlip.embed(base)
-    local e = setmetatable({}, EmbedMT)
-    if base then for k, v in pairs(base) do e[k] = v end end
-    return e
-end
-
 ----------------------------------------------------------------------
 -- Message payloads
 ----------------------------------------------------------------------
@@ -1534,7 +1133,6 @@ local function toPayload(p)
     end
     return enforceLimits(out)
 end
-
 
 -- Optional-argument helper: (reason?, callback?)
 local function reasonCb(a, b)
@@ -1651,6 +1249,15 @@ end
 
 function disFlip.crosspostMessage(token, channel, message, callback)
     simple("Crosspost", token, "POST", path("channels", channel, "messages", message, "crosspost"), nil, callback)
+end
+
+-- What the reaction endpoints want: the unicode emoji itself or "name:id".
+-- Accepts <:name:id> (copied from message content) as well.
+local function reactionEmoji(emoji)
+    if emoji == nil or tostring(emoji) == "" then error("an emoji is required", 3) end
+    local e = disFlip.parseEmoji(emoji)
+    if e then return e.name .. ":" .. e.id end
+    return tostring(emoji)
 end
 
 ----------------------------------------------------------------------
@@ -2108,63 +1715,479 @@ function disFlip.sendLong(token, channel, payload, callback)
 end
 
 ----------------------------------------------------------------------
--- Gateway
+-- Legacy API
+-- Original function names and signatures; every one keeps working. An optional
+-- trailing callback was added where there was none.
 ----------------------------------------------------------------------
 
-disFlip.op = {
-    dispatch = 0,
-    heartbeat = 1,
-    identify = 2,
-    presenceUpdate = 3,
-    voiceUpdate = 4,
-    resume = 6,
-    reconnect = 7,
-    requestGuildMembers = 8,
-    invalidSession = 9,
-    hello = 10,
-    heartbeatAck = 11,
-    unkerr = 4000,
-    unknownOp = 4001,
-    decodeErr = 4002,
-    notAuthenticated = 4003,
-    authFailed = 4004,
-    alreadyAuthenticated = 4005,
-    invalidSeq = 4007,
-    rateLimited = 4008,
-    sessionTimedOut = 4009,
-    invalidShard = 4010,
-    shardingRequired = 4011,
-    invalidAPIVersion = 4012,
-    invalidIntents = 4013,
-    disallowedIntents = 4014
-}
+-- @ param callback function(success: bool, data: table, status: number)
+function disFlip.auth(token, callback)
+    disFlip.request(token, { blocking = true, path = "/users/@me" }, function(ok, data, status)
+        if not ok then
+            dlog("Auth error: HTTP " .. tostring(status))
+            -- data.error is the legacy error field, keep it filled
+            if data and data.error == nil then data.error = data.message or tostring(status) end
+        end
+        if callback then callback(ok, data, status) end
+    end)
+end
 
-disFlip.intents = {
-    GUILDS = 2^0,
-    GUILD_MEMBERS = 2^1,
-    GUILD_MODERATION = 2^2,
-    GUILD_EXPRESSIONS = 2^3,
-    GUILD_INTEGRATIONS = 2^4,
-    GUILD_WEBHOOKS = 2^5,
-    GUILD_INVITES = 2^6,
-    GUILD_VOICE_STATES = 2^7,
-    GUILD_PRESENCES = 2^8,
-    GUILD_MESSAGES = 2^9,
-    GUILD_MESSAGE_REACTIONS = 2^10,
-    GUILD_MESSAGE_TYPING = 2^11,
-    DIRECT_MESSAGES = 2^12,
-    DIRECT_MESSAGE_REACTIONS = 2^13,
-    DIRECT_MESSAGE_TYPING = 2^14,
-    MESSAGE_CONTENT = 2^15,
-    GUILD_SCHEDULED_EVENTS = 2^16,
-    AUTO_MODERATION_CONFIGURATION = 2^20,
-    AUTO_MODERATION_EXECUTION = 2^21,
-    GUILD_MESSAGE_POLLS = 2^24,
-    DIRECT_MESSAGE_POLLS = 2^25,
-    ALL = 56052435
-}
+-- @ param channel id MUST be a STRING
+-- @ param msg string
+-- @ param embed table (one embed, or an array of embeds)
+-- @ param callback optional function(success, data, status)
+function disFlip.sendMessage(token, channel, msg, embed, callback)
+    local payload = {}
+    if msg ~= nil then payload.content = tostring(msg) end
+    if embed then
+        if embed[1] ~= nil then payload.embeds = embed else payload.embeds = { embed } end
+    end
+    call(token, "POST", path("channels", channel, "messages"), enforceLimits(payload), chain("Send message", callback))
+end
 
-disFlip.activityTypes = { PLAYING = 0, STREAMING = 1, LISTENING = 2, WATCHING = 3, CUSTOM = 4, COMPETING = 5 }
+-- @ param title string
+-- @ param desc string
+-- @ param color int
+-- @ param footer string
+function disFlip.formatEmbed(title, desc, color, footer)
+    local embed = {}
+    if title then embed.title = tostring(title) end
+    if desc then embed.description = tostring(desc) end
+    if color then embed.color = tonumber(color) end
+    if footer then embed.footer = { text = tostring(footer) } end
+    embed.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    return embed
+end
+
+-- Create channel (text channel; see disFlip.createChannelEx for other types)
+function disFlip.createChannel(token, guild, name, category, access, callback)
+    local body = {
+        name = tostring(name),
+        type = 0,
+        permission_overwrites = access or {}
+    }
+    if category ~= nil then body.parent_id = tostring(category) end
+    call(token, "POST", path("guilds", guild, "channels"), body, chain("Create channel", callback))
+end
+
+-- Delete channel
+function disFlip.deleteChannel(token, channel, callback, reason)
+    if type(callback) == "string" then callback, reason = reason, callback end
+    call(token, "DELETE", path("channels", channel), nil, chain("Delete channel", callback), { reason = reason })
+end
+
+-- Read messages. The legacy callback gets the plain message list; use
+-- disFlip.getMessages for the (success, data, status) style.
+-- The request is sent without waiting in the queue, so the returned list is
+-- normally complete. If Discord asked us to wait (HTTP 429 / empty bucket) the
+-- answer cannot be had synchronously: the returned table is then filled in
+-- place as soon as the reply arrives (and the callback is called).
+function disFlip.msgRead(token, channel, callback)
+    local ret = {}
+    disFlip.request(token, {
+        blocking = true,
+        path = path("channels", channel, "messages"),
+        query = { limit = 50 }
+    }, function(ok, data, status)
+        if ok then
+            for i = 1, #data do ret[i] = data[i] end
+            if callback then callback(ret) end
+        else
+            warn("Read messages error: HTTP " .. tostring(status))
+        end
+    end)
+    return ret
+end
+
+-- Await new message (legacy: polling. Prefer bot:WaitFor with the Gateway.)
+-- Calls callback(newMessages) once and stops. Returns the timer name, pass it
+-- to timer.Remove to cancel.
+function disFlip.awaitMsg(token, chan, callback)
+    deprecated("awaitMsg", "disFlip.awaitMsg is deprecated: it polls the REST API once a second. " ..
+        "Use the gateway instead: gateway:WaitFor(\"MESSAGE_CREATE\", { channel_id = ... }, timeout, callback) " ..
+        "(bot:WaitFor). Set disFlip.deprecationWarnings = false to hide this note.")
+    if type(callback) ~= "function" then error("awaitMsg: the callback must be a function", 2) end
+    local newest
+    local busy = false
+    local name = "disFlipMsgAwait" .. tostring(chan) .. tostring(math.Round(CurTime(), 0)) .. "_" .. tostring(math.random(1, 1e9))
+
+    local function poll()
+        if busy then return end
+        busy = true
+        local query = { limit = 50 }
+        if newest then query.after = newest end
+        disFlip.request(token, { path = path("channels", chan, "messages"), query = query }, function(ok, data, status)
+            busy = false
+            if not ok then
+                warn("Await messages error: HTTP " .. tostring(status))
+                -- missing access / unknown channel / bad token will not fix themselves
+                if status == 401 or status == 403 or status == 404 then timer.Remove(name) end
+                return
+            end
+            if not newest then
+                -- first poll only remembers the newest message already there
+                newest = "0"
+                for _, m in ipairs(data) do
+                    if disFlip.compareSnowflakes(m.id, newest) > 0 then newest = m.id end
+                end
+                return
+            end
+            if #data > 0 then
+                timer.Remove(name)
+                callback(data)
+            end
+        end)
+    end
+
+    poll()
+    -- a poll that never finds anything must not run (and use requests) forever
+    local polls, maxPolls = 0, disFlip.awaitMaxPolls
+    timer.Create(name, 1, 0, function()
+        polls = polls + 1
+        if maxPolls and polls > maxPolls then
+            timer.Remove(name)
+            warn("awaitMsg for channel " .. tostring(chan) .. " gave up after " .. maxPolls .. " polls")
+            return
+        end
+        poll()
+    end)
+    return name
+end
+
+-- awaitMsg stops by itself after this many one second polls (nil = never)
+disFlip.awaitMaxPolls = 3600
+
+----------------------------------------------------------------------
+-- Guild members (legacy shape) with ?after= pagination
+----------------------------------------------------------------------
+
+-- Fetch every member of a guild (1000 per page, ?after=<last id>).
+--   opts.limit   page size, 1..1000 (default 1000)
+--   opts.after   start after this user id
+--   opts.single  fetch one page only
+--   opts.maxPages safety limit (default 1000)
+--   opts.blocking make the first page blocking (later pages never are)
+--   callback(success, members: array, status)
+-- Requires the GUILD_MEMBERS privileged intent to be enabled for the bot.
+function disFlip.listGuildMembers(token, guild, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    local limit = math.max(1, math.min(1000, opts.limit or 1000))
+    local all, pages = {}, 0
+    local maxPages = opts.maxPages or 1000
+
+    local function page(after)
+        pages = pages + 1
+        disFlip.request(token, {
+            blocking = opts.blocking and pages == 1, -- never chain blocking requests, they freeze the server
+            path = path("guilds", guild, "members"),
+            query = { limit = limit, after = after }
+        }, function(ok, data, status, headers)
+            if not ok then
+                if callback then callback(false, data, status, headers) end
+                return
+            end
+            for _, m in ipairs(data) do all[#all + 1] = m end
+            local last = data[#data]
+            if opts.single or #data < limit or pages >= maxPages or not (last and last.user) then
+                if callback then callback(true, all, status, headers) end
+                return
+            end
+            page(last.user.id)
+        end)
+    end
+
+    page(opts.after)
+end
+
+-- Legacy: callback(result) with result[userId] = { username, roles = {names} }
+function disFlip.getGuildMembers(token, guild, callback)
+    disFlip.listGuildMembers(token, guild, { blocking = true }, function(ok, members, status)
+        if not ok then
+            warn("Members error: HTTP " .. tostring(status))
+            return
+        end
+        -- block only when everything fitted into the one (blocking) page
+        local single = #members < 1000
+        disFlip.request(token, { blocking = single, path = path("guilds", guild, "roles") }, function(ok2, roles, status2)
+            if not ok2 then
+                warn("Roles error: HTTP " .. tostring(status2))
+                return
+            end
+            local roleMap = {}
+            for _, role in ipairs(roles) do roleMap[role.id] = role.name end
+
+            local result = {}
+            for _, member in ipairs(members) do
+                local user = member.user
+                if user then
+                    local userRoles = {}
+                    for _, rid in ipairs(member.roles or {}) do
+                        table.insert(userRoles, roleMap[rid] or rid)
+                    end
+                    local name = user.username
+                    -- accounts migrated to the new username system have discriminator "0"
+                    if user.discriminator and user.discriminator ~= "0" and user.discriminator ~= "0000" then
+                        name = name .. "#" .. user.discriminator
+                    end
+                    result[user.id] = { username = name, roles = userRoles }
+                end
+            end
+            if callback then callback(result) end
+        end)
+    end)
+end
+
+----------------------------------------------------------------------
+-- Embed builder
+--   local e = disFlip.embed():setTitle("Hi"):addField("a", "b", true)
+-- The builder is the embed table itself, it can be passed anywhere an embed
+-- is accepted (sendMessage, payload.embeds = { e1, e2 }). formatEmbed stays.
+----------------------------------------------------------------------
+
+local EMBED_LIMITS = { title = 256, description = 4096, footer = 2048, author = 256, fieldName = 256, fieldValue = 1024, fields = 25, total = 6000 }
+disFlip.embedLimits = EMBED_LIMITS
+
+local EmbedMT = {}
+EmbedMT.__index = EmbedMT
+EmbedMT.__jsontype = "object"
+
+function EmbedMT:setTitle(t) self.title = clip(t, EMBED_LIMITS.title); return self end
+function EmbedMT:setDescription(t) self.description = clip(t, EMBED_LIMITS.description); return self end
+function EmbedMT:setUrl(u) self.url = tostring(u); return self end
+function EmbedMT:setColor(c, g, b) self.color = disFlip.color(c, g, b); return self end
+-- ts: unix time in seconds, default now
+function EmbedMT:setTimestamp(ts) self.timestamp = isoTime(ts or os.time()); return self end
+function EmbedMT:setFooter(text, iconUrl)
+    self.footer = { text = clip(text, EMBED_LIMITS.footer), icon_url = iconUrl }
+    return self
+end
+function EmbedMT:setAuthor(name, url, iconUrl)
+    self.author = { name = clip(name, EMBED_LIMITS.author), url = url, icon_url = iconUrl }
+    return self
+end
+function EmbedMT:setThumbnail(url) self.thumbnail = { url = tostring(url) }; return self end
+function EmbedMT:setImage(url) self.image = { url = tostring(url) }; return self end
+function EmbedMT:addField(name, value, inline)
+    self.fields = self.fields or {}
+    if #self.fields >= EMBED_LIMITS.fields then
+        error("an embed can have at most " .. EMBED_LIMITS.fields .. " fields", 2)
+    end
+    self.fields[#self.fields + 1] = {
+        name = clip(name, EMBED_LIMITS.fieldName),
+        value = clip(value, EMBED_LIMITS.fieldValue),
+        inline = inline and true or false
+    }
+    return self
+end
+
+-- Number of characters Discord counts against the 6000 limit
+function EmbedMT:length()
+    local n = 0
+    local function add(s) if s then n = n + #clip(s, 1e9):gsub("[\128-\191]", "") end end
+    add(self.title); add(self.description)
+    if self.footer then add(self.footer.text) end
+    if self.author then add(self.author.name) end
+    for _, f in ipairs(self.fields or {}) do add(f.name); add(f.value) end
+    return n
+end
+
+-- Plain table copy (no methods), e.g. for util.TableToJSON
+function EmbedMT:build()
+    local out = {}
+    for k, v in pairs(self) do out[k] = v end
+    return out
+end
+
+function disFlip.embed(base)
+    local e = setmetatable({}, EmbedMT)
+    if base then for k, v in pairs(base) do e[k] = v end end
+    return e
+end
+
+----------------------------------------------------------------------
+-- Components
+----------------------------------------------------------------------
+
+-- label text of text inputs / selects that go into a modal (kept out of the JSON)
+local labelOf = setmetatable({}, { __mode = "k" })
+
+local function emojiOf(e)
+    if e == nil then return nil end
+    if type(e) == "table" then return e end
+    e = tostring(e)
+    local name, eid = e:match("^(.-):(%d+)$")
+    if name then return { name = name, id = eid } end
+    return { name = e }
+end
+
+-- Button. For link buttons (style "LINK") the third argument is the url, otherwise the custom_id.
+--   disFlip.button("Click me", "PRIMARY", "btn_click")
+--   disFlip.button("Docs", "LINK", "https://discord.com/developers/docs")
+-- opts: emoji, disabled
+function disFlip.button(label, style, idOrUrl, opts)
+    opts = opts or {}
+    if type(style) == "string" then
+        local s = disFlip.buttonStyles[style:upper()]
+        if not s then error("unknown button style: " .. style, 2) end
+        style = s
+    end
+    style = style or 1
+    if idOrUrl == nil or idOrUrl == "" then error("a button needs a custom_id (or a url for link buttons)", 2) end
+    local b = { type = CT.BUTTON, style = style }
+    if label ~= nil then b.label = clip(label, 80) end
+    if style == 5 then
+        b.url = tostring(idOrUrl)
+    else
+        if #tostring(idOrUrl) > 100 then error("custom_id is longer than 100 characters", 2) end
+        b.custom_id = tostring(idOrUrl)
+    end
+    if opts.emoji then b.emoji = emojiOf(opts.emoji) end
+    if opts.disabled then b.disabled = true end
+    return b
+end
+
+function disFlip.selectOption(label, value, description, opts)
+    opts = opts or {}
+    local o = { label = clip(label, 100), value = tostring(value == nil and label or value) }
+    if description then o.description = clip(description, 100) end
+    if opts.emoji then o.emoji = emojiOf(opts.emoji) end
+    if opts.default then o.default = true end
+    return o
+end
+
+local function selectBase(kind, customId, opts)
+    opts = opts or {}
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 3) end
+    local s = { type = kind, custom_id = tostring(customId) }
+    if opts.min_values and (opts.min_values < 0 or opts.min_values > 25) then error("min_values must be between 0 and 25", 3) end
+    if opts.max_values and (opts.max_values < 1 or opts.max_values > 25) then error("max_values must be between 1 and 25", 3) end
+    if opts.min_values and opts.max_values and opts.min_values > opts.max_values then error("min_values is larger than max_values", 3) end
+    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 150) end
+    for _, k in ipairs({ "placeholder", "min_values", "max_values", "disabled", "required", "default_values" }) do
+        if opts[k] ~= nil then s[k] = opts[k] end
+    end
+    if opts.label then labelOf[s] = opts.label end
+    return s
+end
+
+-- String select menu. options: list of disFlip.selectOption(...) or plain strings.
+-- opts: placeholder, min_values, max_values, disabled, required (modals), label (modals)
+function disFlip.stringSelect(customId, options, opts)
+    local s = selectBase(CT.STRING_SELECT, customId, opts)
+    s.options = {}
+    for i, o in ipairs(options or {}) do
+        if type(o) == "table" then s.options[i] = o else s.options[i] = disFlip.selectOption(o, o) end
+    end
+    if #s.options == 0 or #s.options > 25 then error("a string select needs 1 to 25 options", 2) end
+    return s
+end
+
+function disFlip.userSelect(customId, opts) return selectBase(CT.USER_SELECT, customId, opts) end
+function disFlip.roleSelect(customId, opts) return selectBase(CT.ROLE_SELECT, customId, opts) end
+function disFlip.mentionableSelect(customId, opts) return selectBase(CT.MENTIONABLE_SELECT, customId, opts) end
+function disFlip.channelSelect(customId, opts)
+    local s = selectBase(CT.CHANNEL_SELECT, customId, opts)
+    if opts and opts.channel_types then s.channel_types = opts.channel_types end
+    return s
+end
+
+-- Text input for modals. style: "short" (one line) or "paragraph".
+-- opts: min_length, max_length, required (default true), value, placeholder
+function disFlip.textInput(customId, label, style, opts)
+    opts = opts or {}
+    if style == nil or style == "short" then style = 1 elseif style == "paragraph" then style = 2 end
+    if style ~= 1 and style ~= 2 then error("text input style must be \"short\" or \"paragraph\"", 2) end
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    if opts.max_length and (opts.max_length < 1 or opts.max_length > 4000) then
+        error("text input max_length must be between 1 and 4000", 2)
+    end
+    if opts.min_length and (opts.min_length < 0 or opts.min_length > 4000 or (opts.max_length and opts.min_length > opts.max_length)) then
+        error("text input min_length must be between 0 and max_length (at most 4000)", 2)
+    end
+    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 100) end
+    if opts.value then opts = copy(opts); opts.value = clip(opts.value, opts.max_length or 4000) end
+    local t = { type = CT.TEXT_INPUT, custom_id = tostring(customId), style = style }
+    for _, k in ipairs({ "min_length", "max_length", "required", "value", "placeholder" }) do
+        if opts[k] ~= nil then t[k] = opts[k] end
+    end
+    labelOf[t] = label
+    return t
+end
+
+-- Layout row: up to 5 buttons or exactly one select
+function disFlip.actionRow(...)
+    local items = { ... }
+    if #items == 1 and type(items[1]) == "table" and items[1].type == nil and items[1][1] ~= nil then items = items[1] end
+    if #items == 0 then error("an action row cannot be empty", 2) end
+    local buttons, selects = 0, 0
+    for _, c in ipairs(items) do
+        if c.type == CT.BUTTON then buttons = buttons + 1 else selects = selects + 1 end
+    end
+    if selects > 1 or (selects == 1 and buttons > 0) or buttons > 5 then
+        error("an action row holds up to 5 buttons or a single select menu", 2)
+    end
+    local row = { type = CT.ACTION_ROW, components = {} }
+    for i, c in ipairs(items) do
+        row.components[i] = c
+        local label = labelOf[c]
+        if label and c.type == CT.TEXT_INPUT and c.label == nil then
+            -- text inputs directly in an action row still carry their own label
+            c = copy(c)
+            c.label = clip(label, 45)
+            row.components[i] = c
+        end
+    end
+    return row
+end
+
+-- Label wrapper used in modals: a text/select component with a title and description
+function disFlip.label(label, component, description)
+    local l = { type = CT.LABEL, label = clip(label, 45), component = component }
+    if description then l.description = clip(description, 100) end
+    return l
+end
+
+-- Modal response data. Pass text inputs / selects directly, they are wrapped in labels
+-- (the text given to textInput becomes the label), or pass your own labels / rows.
+--   disFlip.modal("report", "Bug report", {
+--       disFlip.textInput("what", "What happened?", "paragraph", { max_length = 500 }),
+--       disFlip.textInput("where", "Where?")
+--   })
+function disFlip.modal(customId, title, components)
+    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
+    local out = {}
+    for i, c in ipairs(components or {}) do
+        if c.type == CT.LABEL or c.type == CT.ACTION_ROW then
+            out[i] = c
+        else
+            out[i] = disFlip.label(labelOf[c] or c.custom_id, c)
+        end
+    end
+    if #out == 0 or #out > 5 then error("a modal holds 1 to 5 components", 2) end
+    return { custom_id = tostring(customId), title = clip(title, 45), components = out }
+end
+
+-- Values of a submitted modal: { custom_id = "text" | { "selected", ... } }
+function disFlip.modalValues(data)
+    local out = {}
+    local function walk(list)
+        for _, c in ipairs(list or {}) do
+            if c.custom_id then
+                if c.value ~= nil then out[c.custom_id] = c.value
+                elseif c.values ~= nil then out[c.custom_id] = c.values end
+            end
+            if c.component then walk({ c.component }) end
+            if c.components then walk(c.components) end
+        end
+    end
+    walk(data and data.components)
+    return out
+end
+
+----------------------------------------------------------------------
+-- Gateway
+----------------------------------------------------------------------
 
 -- Activity for setPresence. disFlip.activity("with Lua", "PLAYING")
 -- A CUSTOM activity shows `name` as the status text.
@@ -3253,36 +3276,6 @@ disFlip.Message, disFlip.Member, disFlip.Reaction = Message, Member, Reaction
 -- Interactions: slash commands, components, modals
 ----------------------------------------------------------------------
 
-disFlip.interactionTypes = { PING = 1, APPLICATION_COMMAND = 2, MESSAGE_COMPONENT = 3, AUTOCOMPLETE = 4, MODAL_SUBMIT = 5 }
-
-disFlip.callbackTypes = {
-    PONG = 1,
-    MESSAGE = 4,             -- CHANNEL_MESSAGE_WITH_SOURCE
-    DEFERRED_MESSAGE = 5,    -- "thinking...", edit the answer later
-    DEFERRED_UPDATE = 6,     -- components only: acknowledge, edit the message later
-    UPDATE_MESSAGE = 7,      -- components only: edit the message the component is on
-    AUTOCOMPLETE = 8,
-    MODAL = 9
-}
-
-disFlip.commandTypes = { CHAT_INPUT = 1, USER = 2, MESSAGE = 3 }
-
-disFlip.commandOptionTypes = {
-    SUB_COMMAND = 1, SUB_COMMAND_GROUP = 2, STRING = 3, INTEGER = 4, BOOLEAN = 5, USER = 6,
-    CHANNEL = 7, ROLE = 8, MENTIONABLE = 9, NUMBER = 10, ATTACHMENT = 11
-}
-
-disFlip.componentTypes = {
-    ACTION_ROW = 1, BUTTON = 2, STRING_SELECT = 3, TEXT_INPUT = 4, USER_SELECT = 5, ROLE_SELECT = 6,
-    MENTIONABLE_SELECT = 7, CHANNEL_SELECT = 8, LABEL = 18
-}
-
-disFlip.buttonStyles = { PRIMARY = 1, SECONDARY = 2, SUCCESS = 3, DANGER = 4, LINK = 5 }
-
-disFlip.messageFlags = { SUPPRESS_EMBEDS = 4, EPHEMERAL = 64, SUPPRESS_NOTIFICATIONS = 4096, IS_COMPONENTS_V2 = 32768 }
-
-local CT, OT = disFlip.componentTypes, disFlip.commandOptionTypes
-
 ----------------------------------------------------------------------
 -- Application commands
 ----------------------------------------------------------------------
@@ -3518,186 +3511,6 @@ function disFlip.deleteCommand(token, appId, commandId, guild, callback)
         end
         call(token, "DELETE", commandsPath(id_, guild, commandId), nil, chain("Delete command", callback))
     end)
-end
-
-----------------------------------------------------------------------
--- Components
-----------------------------------------------------------------------
-
--- label text of text inputs / selects that go into a modal (kept out of the JSON)
-local labelOf = setmetatable({}, { __mode = "k" })
-
-local function emojiOf(e)
-    if e == nil then return nil end
-    if type(e) == "table" then return e end
-    e = tostring(e)
-    local name, eid = e:match("^(.-):(%d+)$")
-    if name then return { name = name, id = eid } end
-    return { name = e }
-end
-
--- Button. For link buttons (style "LINK") the third argument is the url, otherwise the custom_id.
---   disFlip.button("Click me", "PRIMARY", "btn_click")
---   disFlip.button("Docs", "LINK", "https://discord.com/developers/docs")
--- opts: emoji, disabled
-function disFlip.button(label, style, idOrUrl, opts)
-    opts = opts or {}
-    if type(style) == "string" then
-        local s = disFlip.buttonStyles[style:upper()]
-        if not s then error("unknown button style: " .. style, 2) end
-        style = s
-    end
-    style = style or 1
-    if idOrUrl == nil or idOrUrl == "" then error("a button needs a custom_id (or a url for link buttons)", 2) end
-    local b = { type = CT.BUTTON, style = style }
-    if label ~= nil then b.label = clip(label, 80) end
-    if style == 5 then
-        b.url = tostring(idOrUrl)
-    else
-        if #tostring(idOrUrl) > 100 then error("custom_id is longer than 100 characters", 2) end
-        b.custom_id = tostring(idOrUrl)
-    end
-    if opts.emoji then b.emoji = emojiOf(opts.emoji) end
-    if opts.disabled then b.disabled = true end
-    return b
-end
-
-function disFlip.selectOption(label, value, description, opts)
-    opts = opts or {}
-    local o = { label = clip(label, 100), value = tostring(value == nil and label or value) }
-    if description then o.description = clip(description, 100) end
-    if opts.emoji then o.emoji = emojiOf(opts.emoji) end
-    if opts.default then o.default = true end
-    return o
-end
-
-local function selectBase(kind, customId, opts)
-    opts = opts or {}
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 3) end
-    local s = { type = kind, custom_id = tostring(customId) }
-    if opts.min_values and (opts.min_values < 0 or opts.min_values > 25) then error("min_values must be between 0 and 25", 3) end
-    if opts.max_values and (opts.max_values < 1 or opts.max_values > 25) then error("max_values must be between 1 and 25", 3) end
-    if opts.min_values and opts.max_values and opts.min_values > opts.max_values then error("min_values is larger than max_values", 3) end
-    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 150) end
-    for _, k in ipairs({ "placeholder", "min_values", "max_values", "disabled", "required", "default_values" }) do
-        if opts[k] ~= nil then s[k] = opts[k] end
-    end
-    if opts.label then labelOf[s] = opts.label end
-    return s
-end
-
--- String select menu. options: list of disFlip.selectOption(...) or plain strings.
--- opts: placeholder, min_values, max_values, disabled, required (modals), label (modals)
-function disFlip.stringSelect(customId, options, opts)
-    local s = selectBase(CT.STRING_SELECT, customId, opts)
-    s.options = {}
-    for i, o in ipairs(options or {}) do
-        if type(o) == "table" then s.options[i] = o else s.options[i] = disFlip.selectOption(o, o) end
-    end
-    if #s.options == 0 or #s.options > 25 then error("a string select needs 1 to 25 options", 2) end
-    return s
-end
-
-function disFlip.userSelect(customId, opts) return selectBase(CT.USER_SELECT, customId, opts) end
-function disFlip.roleSelect(customId, opts) return selectBase(CT.ROLE_SELECT, customId, opts) end
-function disFlip.mentionableSelect(customId, opts) return selectBase(CT.MENTIONABLE_SELECT, customId, opts) end
-function disFlip.channelSelect(customId, opts)
-    local s = selectBase(CT.CHANNEL_SELECT, customId, opts)
-    if opts and opts.channel_types then s.channel_types = opts.channel_types end
-    return s
-end
-
--- Text input for modals. style: "short" (one line) or "paragraph".
--- opts: min_length, max_length, required (default true), value, placeholder
-function disFlip.textInput(customId, label, style, opts)
-    opts = opts or {}
-    if style == nil or style == "short" then style = 1 elseif style == "paragraph" then style = 2 end
-    if style ~= 1 and style ~= 2 then error("text input style must be \"short\" or \"paragraph\"", 2) end
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
-    if opts.max_length and (opts.max_length < 1 or opts.max_length > 4000) then
-        error("text input max_length must be between 1 and 4000", 2)
-    end
-    if opts.min_length and (opts.min_length < 0 or opts.min_length > 4000 or (opts.max_length and opts.min_length > opts.max_length)) then
-        error("text input min_length must be between 0 and max_length (at most 4000)", 2)
-    end
-    if opts.placeholder then opts = copy(opts); opts.placeholder = clip(opts.placeholder, 100) end
-    if opts.value then opts = copy(opts); opts.value = clip(opts.value, opts.max_length or 4000) end
-    local t = { type = CT.TEXT_INPUT, custom_id = tostring(customId), style = style }
-    for _, k in ipairs({ "min_length", "max_length", "required", "value", "placeholder" }) do
-        if opts[k] ~= nil then t[k] = opts[k] end
-    end
-    labelOf[t] = label
-    return t
-end
-
--- Layout row: up to 5 buttons or exactly one select
-function disFlip.actionRow(...)
-    local items = { ... }
-    if #items == 1 and type(items[1]) == "table" and items[1].type == nil and items[1][1] ~= nil then items = items[1] end
-    if #items == 0 then error("an action row cannot be empty", 2) end
-    local buttons, selects = 0, 0
-    for _, c in ipairs(items) do
-        if c.type == CT.BUTTON then buttons = buttons + 1 else selects = selects + 1 end
-    end
-    if selects > 1 or (selects == 1 and buttons > 0) or buttons > 5 then
-        error("an action row holds up to 5 buttons or a single select menu", 2)
-    end
-    local row = { type = CT.ACTION_ROW, components = {} }
-    for i, c in ipairs(items) do
-        row.components[i] = c
-        local label = labelOf[c]
-        if label and c.type == CT.TEXT_INPUT and c.label == nil then
-            -- text inputs directly in an action row still carry their own label
-            c = copy(c)
-            c.label = clip(label, 45)
-            row.components[i] = c
-        end
-    end
-    return row
-end
-
--- Label wrapper used in modals: a text/select component with a title and description
-function disFlip.label(label, component, description)
-    local l = { type = CT.LABEL, label = clip(label, 45), component = component }
-    if description then l.description = clip(description, 100) end
-    return l
-end
-
--- Modal response data. Pass text inputs / selects directly, they are wrapped in labels
--- (the text given to textInput becomes the label), or pass your own labels / rows.
---   disFlip.modal("report", "Bug report", {
---       disFlip.textInput("what", "What happened?", "paragraph", { max_length = 500 }),
---       disFlip.textInput("where", "Where?")
---   })
-function disFlip.modal(customId, title, components)
-    if #tostring(customId) > 100 then error("custom_id is longer than 100 characters", 2) end
-    local out = {}
-    for i, c in ipairs(components or {}) do
-        if c.type == CT.LABEL or c.type == CT.ACTION_ROW then
-            out[i] = c
-        else
-            out[i] = disFlip.label(labelOf[c] or c.custom_id, c)
-        end
-    end
-    if #out == 0 or #out > 5 then error("a modal holds 1 to 5 components", 2) end
-    return { custom_id = tostring(customId), title = clip(title, 45), components = out }
-end
-
--- Values of a submitted modal: { custom_id = "text" | { "selected", ... } }
-function disFlip.modalValues(data)
-    local out = {}
-    local function walk(list)
-        for _, c in ipairs(list or {}) do
-            if c.custom_id then
-                if c.value ~= nil then out[c.custom_id] = c.value
-                elseif c.values ~= nil then out[c.custom_id] = c.values end
-            end
-            if c.component then walk({ c.component }) end
-            if c.components then walk(c.components) end
-        end
-    end
-    walk(data and data.components)
-    return out
 end
 
 ----------------------------------------------------------------------
@@ -4254,5 +4067,197 @@ end
 
 disFlip.Router = Router
 disFlip.Context = Ctx
+
+----------------------------------------------------------------------
+-- Utilities
+-- Snowflakes, permissions, mentions, text formatting, colours.
+----------------------------------------------------------------------
+
+local DISCORD_EPOCH = 1420070400000
+
+-- Unix timestamp in seconds (float, millisecond precision) of a snowflake.
+function disFlip.snowflakeToTimestamp(id)
+    local n = tonumber(id)
+    if not n then return nil end
+    return (math.floor(n / 4194304) + DISCORD_EPOCH) / 1000
+end
+
+-- Smallest snowflake (string) for a Unix timestamp in seconds.
+function disFlip.timestampToSnowflake(ts)
+    local ms = math.floor(ts * 1000) - DISCORD_EPOCH
+    if ms < 0 then ms = 0 end
+    return string.format("%.0f", ms * 4194304)
+end
+
+-- Compare two snowflake strings numerically without losing precision.
+-- Returns -1, 0 or 1.
+function disFlip.compareSnowflakes(a, b)
+    a, b = tostring(a), tostring(b)
+    if #a ~= #b then return #a < #b and -1 or 1 end
+    if a == b then return 0 end
+    return a < b and -1 or 1
+end
+
+-- Add permission flags (numbers or names) into a decimal string for the API.
+--   disFlip.permissionString("SEND_MESSAGES", disFlip.permissions.VIEW_CHANNEL)
+-- Duplicate flags are counted once (plain "+" would double them).
+function disFlip.permissionString(...)
+    local seen, total = {}, 0
+    for i = 1, select("#", ...) do
+        local p = select(i, ...)
+        if type(p) == "string" and disFlip.permissions[p] then p = disFlip.permissions[p] end
+        p = tonumber(p)
+        if p and not seen[p] then
+            seen[p] = true
+            total = total + p
+        end
+    end
+    return string.format("%.0f", total)
+end
+
+-- Does the permission value (number or decimal string) contain the flag?
+-- ADMINISTRATOR counts as every permission.
+function disFlip.hasPermission(perms, flag)
+    perms = tonumber(perms) or 0
+    if type(flag) == "string" then flag = disFlip.permissions[flag] end
+    if not flag then return false end
+    local admin = disFlip.permissions.ADMINISTRATOR
+    if math.floor(perms / admin) % 2 == 1 then return true end
+    return math.floor(perms / flag) % 2 == 1
+end
+
+-- Permission overwrite entry for createChannel / editChannel.
+--   kind: "role" or "member" (also accepts 0 / 1)
+--   allow, deny: number, name, or table of numbers/names
+function disFlip.permissionOverwrite(id, kind, allow, deny)
+    local function pack(v)
+        if v == nil then return "0" end
+        if type(v) == "table" then return disFlip.permissionString(unpack(v)) end
+        return disFlip.permissionString(v)
+    end
+    local t = kind
+    if kind == "role" then t = 0 elseif kind == "member" or kind == "user" then t = 1 end
+    return { id = tostring(id), type = t, allow = pack(allow), deny = pack(deny) }
+end
+
+function disFlip.mentionUser(id) return "<@" .. tostring(id) .. ">" end
+function disFlip.mentionRole(id) return "<@&" .. tostring(id) .. ">" end
+function disFlip.mentionChannel(id) return "<#" .. tostring(id) .. ">" end
+
+-- Discord timestamp markdown. ts: unix time in seconds. style: t T d D f F R s S
+-- (default f) or a name: shortTime, longTime, shortDate, longDate, shortDateTime
+-- (default), longDateTime, relative. Invalid input raises an error.
+local TIMESTAMP_STYLES = {
+    shortTime = "t", longTime = "T", shortDate = "d", longDate = "D",
+    shortDateTime = "f", longDateTime = "F", relative = "R"
+}
+function disFlip.timestampTag(ts, style)
+    ts = tonumber(ts)
+    if not ts or ts ~= ts or ts == math.huge or ts == -math.huge then
+        error("timestampTag: ts must be a unix time in seconds, got " .. tostring(ts), 2)
+    end
+    style = TIMESTAMP_STYLES[style] or style or "f"
+    if not tostring(style):find("^[tTdDfFRsS]$") then
+        error("timestampTag: unknown style '" .. tostring(style) .. "', use one of t T d D f F R", 2)
+    end
+    return "<t:" .. string.format("%.0f", ts) .. ":" .. style .. ">"
+end
+
+-- Custom emoji markdown for message content: <:name:id> (or <a:name:id>)
+function disFlip.emojiTag(name, id, animated)
+    return "<" .. (animated and "a" or "") .. ":" .. name .. ":" .. tostring(id) .. ">"
+end
+
+-- Parse "<:name:id>", "<a:name:id>" or "name:id". Returns { name, id, animated } or
+-- nil for a plain unicode emoji.
+function disFlip.parseEmoji(s)
+    s = tostring(s or "")
+    local anim, name, eid = s:match("^<(a?):([%w_]+):(%d+)>$")
+    if not name then
+        name, eid = s:match("^([%w_]+):(%d+)$")
+        anim = ""
+    end
+    if not name then return nil end
+    return { name = name, id = eid, animated = anim == "a" }
+end
+
+-- Ids mentioned in a text: { users = {...}, roles = {...}, channels = {...}, everyone = bool }
+function disFlip.parseMentions(text)
+    text = tostring(text or "")
+    local out = { users = {}, roles = {}, channels = {}, everyone = false }
+    for id_ in text:gmatch("<@!?(%d+)>") do out.users[#out.users + 1] = id_ end
+    for id_ in text:gmatch("<@&(%d+)>") do out.roles[#out.roles + 1] = id_ end
+    for id_ in text:gmatch("<#(%d+)>") do out.channels[#out.channels + 1] = id_ end
+    out.everyone = text:find("@everyone", 1, true) ~= nil or text:find("@here", 1, true) ~= nil
+    return out
+end
+
+local ZWSP = "\226\128\139" -- U+200B zero width space
+
+-- Make a text harmless: @everyone / @here and <@user>, <@&role> mentions no longer
+-- ping anybody (a zero width space is inserted after the "@"). Use it for text
+-- that comes from players. Pass opts { users = false } / { roles = false } /
+-- { everyone = false } to leave one kind alone.
+function disFlip.escapeMentions(text, opts)
+    text = tostring(text == nil and "" or text)
+    opts = opts or {}
+    if opts.everyone ~= false then
+        text = text:gsub("@(everyone)", "@" .. ZWSP .. "%1"):gsub("@(here)", "@" .. ZWSP .. "%1")
+    end
+    if opts.roles ~= false then text = text:gsub("<@&", "<@" .. ZWSP .. "&") end
+    if opts.users ~= false then text = text:gsub("<@(!?%d)", "<@" .. ZWSP .. "%1") end
+    return text
+end
+
+-- Escape markdown so the text is shown literally: * _ ~ ` | > \ [ ] ( ) and a
+-- heading / list / quote marker at the start of a line. opts.links = false keeps [] ().
+function disFlip.escapeMarkdown(text, opts)
+    text = tostring(text == nil and "" or text)
+    opts = opts or {}
+    text = text:gsub("[\\%*_~`|>]", "\\%0")
+    if opts.links ~= false then text = text:gsub("[%[%]%(%)]", "\\%0") end
+    -- "# title", "- item", "+ item", "1. item" at a line start
+    text = text:gsub("^([#%-%+]+) ", "\\%1 "):gsub("\n([#%-%+]+) ", "\n\\%1 ")
+    text = text:gsub("^(%d+)%. ", "%1\\. "):gsub("\n(%d+)%. ", "\n%1\\. ")
+    return text
+end
+
+-- Text from a player, safe to put into a message: markdown and mentions escaped.
+function disFlip.safeText(text)
+    return disFlip.escapeMentions(disFlip.escapeMarkdown(text))
+end
+
+function disFlip.bold(s) return "**" .. tostring(s) .. "**" end
+function disFlip.italic(s) return "*" .. tostring(s) .. "*" end
+function disFlip.underline(s) return "__" .. tostring(s) .. "__" end
+function disFlip.strike(s) return "~~" .. tostring(s) .. "~~" end
+function disFlip.spoiler(s) return "||" .. tostring(s) .. "||" end
+function disFlip.quote(s) return (tostring(s):gsub("^", "> "):gsub("\n", "\n> ")) end
+function disFlip.inlineCode(s)
+    s = tostring(s)
+    -- a backtick inside needs a longer fence
+    return s:find("`", 1, true) and ("`` " .. s .. " ``") or ("`" .. s .. "`")
+end
+-- Code block; a ``` inside the text cannot close the block early.
+function disFlip.codeBlock(s, lang)
+    s = tostring(s):gsub("```", "`" .. ZWSP .. "``")
+    return "```" .. (lang or "") .. "\n" .. s .. "\n```"
+end
+-- Masked link. The url is wrapped in <> so no embed is created when preview = false.
+function disFlip.hyperlink(text, url, preview)
+    return "[" .. tostring(text) .. "](" .. (preview and tostring(url) or ("<" .. tostring(url) .. ">")) .. ")"
+end
+
+-- Colour as a number: disFlip.color(255, 0, 0), disFlip.color("#ff0000"), disFlip.color(0xff0000)
+function disFlip.color(r, g, b)
+    if g == nil then
+        if type(r) == "string" then
+            local hex = r:gsub("^#", ""):gsub("^0[xX]", "")
+            return tonumber(hex, 16) or 0
+        end
+        return tonumber(r) or 0
+    end
+    return math.floor(r) * 65536 + math.floor(g) * 256 + math.floor(b)
+end
 
 _G.disFlip = disFlip
