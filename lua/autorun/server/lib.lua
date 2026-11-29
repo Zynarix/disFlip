@@ -968,8 +968,9 @@ function disFlip.createChannel(token, guild, name, category, access, callback)
 end
 
 -- Delete channel
-function disFlip.deleteChannel(token, channel, callback)
-    call(token, "DELETE", path("channels", channel), nil, chain("Delete channel", callback))
+function disFlip.deleteChannel(token, channel, callback, reason)
+    if type(callback) == "string" then callback, reason = reason, callback end
+    call(token, "DELETE", path("channels", channel), nil, chain("Delete channel", callback), { reason = reason })
 end
 
 -- Read messages. The legacy callback gets the plain message list; use
@@ -1933,6 +1934,148 @@ end
 function disFlip.deleteWebhookMessage(webhook, webhookToken, message, callback)
     simple("Delete webhook message", nil, "DELETE", path("webhooks", webhook, webhookToken, "messages", message), nil, callback,
         { noAuth = true, noGlobal = true })
+end
+
+----------------------------------------------------------------------
+-- More REST: users, roles, invites, emojis, audit log, long messages
+----------------------------------------------------------------------
+
+function disFlip.getUser(token, user, callback)
+    simple("Get user", token, "GET", path("users", user), nil, callback)
+end
+
+-- Guilds the bot is in. opts { limit, before, after, with_counts }
+function disFlip.getBotGuilds(token, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get guilds", token, "GET", "/users/@me/guilds", nil, callback,
+        { query = { limit = opts.limit, before = opts.before, after = opts.after, with_counts = opts.with_counts and true or nil } })
+end
+
+function disFlip.leaveGuild(token, guild, callback)
+    simple("Leave guild", token, "DELETE", path("users", "@me", "guilds", guild), nil, callback)
+end
+
+-- Role. opts: name, permissions (number/name list/string), color, hoist, mentionable, icon
+local function roleBody(opts)
+    local body = copy(opts)
+    body.reason = nil
+    if body.name ~= nil then body.name = tostring(body.name) end
+    if type(body.permissions) == "table" then body.permissions = disFlip.permissionString(unpack(body.permissions))
+    elseif type(body.permissions) == "number" then body.permissions = string.format("%.0f", body.permissions) end
+    if body.color ~= nil then body.color = disFlip.color(body.color) end
+    return body
+end
+
+function disFlip.createRole(token, guild, opts, callback)
+    opts = opts or {}
+    simple("Create role", token, "POST", path("guilds", guild, "roles"), roleBody(opts), callback, { reason = opts.reason })
+end
+
+function disFlip.editRole(token, guild, role, opts, callback)
+    opts = opts or {}
+    simple("Edit role", token, "PATCH", path("guilds", guild, "roles", role), roleBody(opts), callback, { reason = opts.reason })
+end
+
+function disFlip.deleteRole(token, guild, role, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Delete role", token, "DELETE", path("guilds", guild, "roles", role), nil, callback, { reason = reason })
+end
+
+-- Invites. opts: max_age (seconds, 0 = never), max_uses, temporary, unique
+function disFlip.createInvite(token, channel, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    local body = json.object(copy(opts))
+    local reason = body.reason
+    body.reason = nil
+    simple("Create invite", token, "POST", path("channels", channel, "invites"), body, callback, { reason = reason })
+end
+
+function disFlip.getChannelInvites(token, channel, callback)
+    simple("Get invites", token, "GET", path("channels", channel, "invites"), nil, callback)
+end
+
+function disFlip.getGuildInvites(token, guild, callback)
+    simple("Get invites", token, "GET", path("guilds", guild, "invites"), nil, callback)
+end
+
+function disFlip.deleteInvite(token, code, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Delete invite", token, "DELETE", path("invites", code), nil, callback, { reason = reason })
+end
+
+function disFlip.getEmojis(token, guild, callback)
+    simple("Get emojis", token, "GET", path("guilds", guild, "emojis"), nil, callback)
+end
+
+-- image: a data URI ("data:image/png;base64,....")
+function disFlip.createEmoji(token, guild, name, image, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Create emoji", token, "POST", path("guilds", guild, "emojis"), { name = tostring(name), image = image, roles = json.array({}) }, callback, { reason = reason })
+end
+
+function disFlip.deleteEmoji(token, guild, emoji, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Delete emoji", token, "DELETE", path("guilds", guild, "emojis", emoji), nil, callback, { reason = reason })
+end
+
+-- Audit log. opts { user_id, action_type, before, limit }
+function disFlip.getAuditLog(token, guild, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    simple("Get audit log", token, "GET", path("guilds", guild, "audit-logs"), nil, callback,
+        { query = { user_id = opts.user_id, action_type = opts.action_type, before = opts.before, after = opts.after, limit = opts.limit } })
+end
+
+-- Edit the guild (name, verification_level, ...)
+function disFlip.editGuild(token, guild, data, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    simple("Edit guild", token, "PATCH", path("guilds", guild), data, callback, { reason = reason })
+end
+
+-- Move a member into a voice channel (nil / null disconnects them)
+function disFlip.moveMember(token, guild, user, channel, reason, callback)
+    reason, callback = reasonCb(reason, callback)
+    disFlip.editMember(token, guild, user, { channel_id = channel == nil and NULL or tostring(channel) }, reason, callback)
+end
+
+function disFlip.getWebhook(webhook, webhookToken, callback)
+    simple("Get webhook", nil, "GET", path("webhooks", webhook, webhookToken), nil, callback, { noAuth = true, noGlobal = true })
+end
+
+function disFlip.getWebhookMessage(webhook, webhookToken, message, callback)
+    simple("Get webhook message", nil, "GET", path("webhooks", webhook, webhookToken, "messages", message), nil, callback,
+        { noAuth = true, noGlobal = true })
+end
+
+-- Send a text of any length: it is split with splitMessage and the pieces are sent one
+-- after the other (in order). callback(success, listOfMessages, status) after the last piece.
+-- payload may be a string or a table; embeds and components go with the LAST piece.
+function disFlip.sendLong(token, channel, payload, callback)
+    if type(payload) == "string" or type(payload) == "number" then payload = { content = tostring(payload) } end
+    payload = copy(payload)
+    local parts = disFlip.splitMessage(payload.content or "")
+    local sent, i = {}, 0
+    local function nextPart()
+        i = i + 1
+        local p
+        if i == #parts then p = payload else p = { content = parts[i] } end
+        p.content = parts[i]
+        if i == #parts and parts[i] == "" then p.content = nil end
+        disFlip.sendMessageEx(token, channel, p, function(ok, data, status, headers)
+            if not ok then
+                if callback then callback(false, data, status, headers) end
+                return
+            end
+            sent[#sent + 1] = data
+            if i >= #parts then
+                if callback then callback(true, sent, status, headers) end
+            else
+                nextPart()
+            end
+        end)
+    end
+    nextPart()
 end
 
 ----------------------------------------------------------------------
