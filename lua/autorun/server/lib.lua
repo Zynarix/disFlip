@@ -1466,7 +1466,9 @@ function disFlip.deleteWebhookMessage(webhook, webhookToken, message, callback)
         { noAuth = true, noGlobal = true })
 end
 
--- Gateways and etc.
+----------------------------------------------------------------------
+-- Gateway
+----------------------------------------------------------------------
 
 disFlip.op = {
     dispatch = 0,
@@ -1521,101 +1523,662 @@ disFlip.intents = {
     ALL = 56052435
 }
 
-function disFlip.formGatewayMsg(op, data)
-    if not data then
-        return util.TableToJSON({ op = op })
-    end
-    return util.TableToJSON({ op = op, d = data })
+disFlip.activityTypes = { PLAYING = 0, STREAMING = 1, LISTENING = 2, WATCHING = 3, CUSTOM = 4, COMPETING = 5 }
+
+-- Activity for setPresence. disFlip.activity("with Lua", "PLAYING")
+-- A CUSTOM activity shows `name` as the status text.
+function disFlip.activity(name, kind, url)
+    if type(kind) == "string" then kind = disFlip.activityTypes[kind:upper()] end
+    kind = kind or 0
+    if kind == 4 then return { name = "Custom Status", type = 4, state = tostring(name) } end
+    return { name = tostring(name), type = kind, url = url }
 end
 
-function disFlip.startGateway(token, ints)
-    local con = GWSockets.createWebSocket(wss)
-    con.hbint = 0
-    con.sid = nil
-    con.resu = ""
-    con.seq = 0
-    con.callback = {}
+-- Tunables (also overridden by tests)
+disFlip.reconnectBase = 1       -- first reconnect delay in seconds, doubled each attempt
+disFlip.reconnectMax = 60       -- upper bound of the delay
+disFlip.reconnectJitter = 0.2   -- random extra of up to 20 percent
+disFlip.helloTimeout = 30       -- seconds to wait for HELLO after connecting
+disFlip.random = function() return math.random() end
 
-    con:setHeader("User-Agent", userAgent)
+-- Close codes after which reconnecting cannot work (bad token, bad intents ...)
+local FATAL_CLOSE = {
+    [4004] = "authentication failed: the token is wrong",
+    [4010] = "invalid shard",
+    [4011] = "sharding required",
+    [4012] = "invalid API version",
+    [4013] = "invalid intents, check https://discord.com/developers/docs/topics/gateway#gateway-intents",
+    [4014] = "disallowed intents: enable the privileged intent in the Developer Portal"
+}
+-- Close codes after which the session is gone and the bot has to identify again
+local NO_RESUME_CLOSE = { [4007] = true, [4009] = true }
 
-    function con:onConnected()
-        print("[DisFlip] Connected to Discord Gateway")
+function disFlip.formGatewayMsg(op, data)
+    -- "d" is always present: heartbeats carry null until the first event arrived
+    return json.encode({ op = op, d = data == nil and NULL or data })
+end
+
+-- Delay in seconds before reconnect attempt number `attempt` (0, 1, 2 ...)
+function disFlip.gatewayBackoff(attempt)
+    local delay = math.min(disFlip.reconnectMax, disFlip.reconnectBase * 2 ^ attempt)
+    return delay * (1 + disFlip.reconnectJitter * disFlip.random())
+end
+
+----------------------------------------------------------------------
+-- Cache (optional): guilds, channels, roles and members
+-- gw = disFlip.startGateway(token, intents, { cache = true }); gw.cache:getGuild(id)
+----------------------------------------------------------------------
+
+local Cache = {}
+Cache.__index = Cache
+
+local GUILD_COLLECTIONS = {
+    channels = true, threads = true, roles = true, members = true, presences = true, voice_states = true,
+    stage_instances = true, guild_scheduled_events = true, emojis = true, stickers = true, soundboard_sounds = true
+}
+
+function disFlip.createCache()
+    return setmetatable({ guilds = {}, channelGuild = {}, unavailable = {} }, Cache)
+end
+
+local function guildEntry(self, gid)
+    local g = self.guilds[gid]
+    if not g then
+        g = { id = gid, channels = {}, roles = {}, members = {} }
+        self.guilds[gid] = g
     end
+    return g
+end
 
-    function con:onDisconnected(errCode, errStr)
-        print("[DisFlip] Disconnected: " .. tostring(errCode) .. " (" .. tostring(errStr) .. ")")
-        timer.Remove("DisFlipHB_" .. (self.sid or "nil"))
-    end
+local function storeChannel(self, gid, ch)
+    if not (gid and ch and ch.id) then return end
+    ch.guild_id = ch.guild_id or gid
+    guildEntry(self, gid).channels[ch.id] = ch
+    self.channelGuild[ch.id] = gid
+end
 
-    function con:onMessage(msg)
-        local op, intents = disFlip.op, disFlip.intents
-        local data = util.JSONToTable(msg)
-        if not data or not data.op then return end
+local function storeMember(self, gid, m)
+    if not (gid and m and m.user and m.user.id) then return end
+    guildEntry(self, gid).members[m.user.id] = m
+end
 
-        local opc = tonumber(data.op)
-        local t = data.d
-
-        if opc == op.hello then
-            if not t or not t.heartbeat_interval then return end
-            self.hbint = t.heartbeat_interval / 1000
-
-            timer.Simple(self.hbint * math.Rand(0.1, 0.8), function()
-                if not self:IsValid() then return end
-
-                self:write(disFlip.formGatewayMsg(op.heartbeat, nil))
-                timer.Simple(0.05, function()
-                    if not self:IsValid() then return end
-
-                    self:write(disFlip.formGatewayMsg(op.identify, {
-                        token = token,
-                        properties = {
-                            os = system.IsWindows() and "windows" or "linux",
-                            browser = "DisFlip",
-                            device = "DisFlip",
-                        },
-                        large_threshold = 250,
-                        intents = ints or intents.ALL
-                    }))
-                end)
-
-                local tid = "DisFlipHB_" .. string.sub(token, 1, 8)
-                timer.Create(tid, self.hbint, 0, function()
-                    if not self:IsValid() then timer.Remove(tid) return end
-                    self:write(disFlip.formGatewayMsg(op.heartbeat, self.seq))
-                end)
-            end)
-
-        elseif opc == op.heartbeat then
-            self:write(disFlip.formGatewayMsg(op.heartbeat, self.seq))
-
-        elseif opc == op.dispatch then
-            self.seq = data.s
-            self.sid = (t and t.session_id) or self.sid
-            self.resu = (t and t.resume_gateway_url) or self.resu
-
-            if data.t and self.callback[data.t] then
-                self.callback[data.t](t)
+function Cache:handle(name, d)
+    if type(d) ~= "table" then return end
+    if name == "READY" then
+        self.user = d.user
+        for _, g in ipairs(d.guilds or {}) do
+            if g.id then self.unavailable[g.id] = true end
+        end
+    elseif name == "GUILD_CREATE" then
+        local gid = d.id
+        if not gid then return end
+        local entry = { id = gid, channels = {}, roles = {}, members = {} }
+        for k, v in pairs(d) do
+            if not GUILD_COLLECTIONS[k] then entry[k] = v end
+        end
+        self.guilds[gid] = entry
+        self.unavailable[gid] = nil
+        for _, ch in ipairs(d.channels or {}) do storeChannel(self, gid, ch) end
+        for _, th in ipairs(d.threads or {}) do storeChannel(self, gid, th) end
+        for _, r in ipairs(d.roles or {}) do entry.roles[r.id] = r end
+        for _, m in ipairs(d.members or {}) do storeMember(self, gid, m) end
+    elseif name == "GUILD_UPDATE" then
+        local entry = guildEntry(self, d.id)
+        for k, v in pairs(d) do
+            if not GUILD_COLLECTIONS[k] then entry[k] = v end
+        end
+        for _, r in ipairs(d.roles or {}) do entry.roles[r.id] = r end
+    elseif name == "GUILD_DELETE" then
+        local entry = self.guilds[d.id]
+        if d.unavailable then
+            -- an outage, the bot is still a member
+            if entry then entry.unavailable = true end
+            self.unavailable[d.id] = true
+        elseif entry then
+            for cid in pairs(entry.channels) do self.channelGuild[cid] = nil end
+            self.guilds[d.id] = nil
+            self.unavailable[d.id] = nil
+        end
+    elseif name == "CHANNEL_CREATE" or name == "CHANNEL_UPDATE" or name == "THREAD_CREATE" or name == "THREAD_UPDATE" then
+        storeChannel(self, d.guild_id, d)
+    elseif name == "THREAD_LIST_SYNC" then
+        for _, th in ipairs(d.threads or {}) do storeChannel(self, d.guild_id, th) end
+    elseif name == "CHANNEL_DELETE" or name == "THREAD_DELETE" then
+        local gid = d.guild_id or self.channelGuild[d.id]
+        local entry = gid and self.guilds[gid]
+        if entry then entry.channels[d.id] = nil end
+        self.channelGuild[d.id] = nil
+    elseif name == "GUILD_ROLE_CREATE" or name == "GUILD_ROLE_UPDATE" then
+        if d.guild_id and d.role then guildEntry(self, d.guild_id).roles[d.role.id] = d.role end
+    elseif name == "GUILD_ROLE_DELETE" then
+        local entry = self.guilds[d.guild_id]
+        if entry then entry.roles[d.role_id] = nil end
+    elseif name == "GUILD_MEMBER_ADD" then
+        storeMember(self, d.guild_id, d)
+    elseif name == "GUILD_MEMBER_UPDATE" then
+        local entry = d.guild_id and guildEntry(self, d.guild_id)
+        local uid = d.user and d.user.id
+        if entry and uid then
+            local m = entry.members[uid]
+            if m then
+                for k, v in pairs(d) do m[k] = v end
+            else
+                entry.members[uid] = d
             end
+        end
+    elseif name == "GUILD_MEMBER_REMOVE" then
+        local entry = self.guilds[d.guild_id]
+        if entry and d.user then entry.members[d.user.id] = nil end
+    elseif name == "GUILD_MEMBERS_CHUNK" then
+        for _, m in ipairs(d.members or {}) do storeMember(self, d.guild_id, m) end
+    end
+end
 
-        elseif opc == op.invalidSession then
-            self:close()
-            error("[DisFlip] Invalid session")
+function Cache:getGuild(gid) return self.guilds[tostring(gid)] end
 
-        elseif opc == op.invalidIntents then
-            self:close()
-            error("[DisFlip] Invalid intents. Check https://discord.com/developers/docs/topics/gateway#gateway-intents")
+function Cache:getChannel(cid)
+    cid = tostring(cid)
+    local gid = self.channelGuild[cid]
+    local g = gid and self.guilds[gid]
+    return g and g.channels[cid]
+end
 
-        elseif opc == op.sessionTimedOut then
-            print("[DisFlip] Session timed out. Reconnecting...")
-            self:close()
-            disFlip.startGateway(token, ints)
+function Cache:getRole(gid, rid)
+    local g = self.guilds[tostring(gid)]
+    return g and g.roles[tostring(rid)]
+end
+
+function Cache:getMember(gid, uid)
+    local g = self.guilds[tostring(gid)]
+    return g and g.members[tostring(uid)]
+end
+
+function Cache:guildCount()
+    local n = 0
+    for _ in pairs(self.guilds) do n = n + 1 end
+    return n
+end
+
+function Cache:clear()
+    self.guilds, self.channelGuild, self.unavailable = {}, {}, {}
+end
+
+----------------------------------------------------------------------
+-- Gateway connection
+----------------------------------------------------------------------
+
+local Gateway = {}
+Gateway.__index = Gateway
+local gatewaySeq, hookSeq, nonceSeq, waitSeq = 0, 0, 0, 0
+
+local function timerName(self, what) return "DisFlip" .. what .. "_" .. self.id end
+
+function Gateway:_stopTimers()
+    timer.Remove(timerName(self, "HB"))
+    timer.Remove(timerName(self, "HBFirst"))
+    timer.Remove(timerName(self, "Hello"))
+end
+
+function Gateway:_clearSession()
+    self.sid, self.resu, self.seq = nil, "", nil
+end
+
+-- Send an op to the gateway. d may be nil (sent as null).
+function Gateway:send(op, d)
+    if not self.ws then return false end
+    self.ws:write(disFlip.formGatewayMsg(op, d))
+    return true
+end
+
+-- GWSockets objects are passed around as "con" in old code: keep these working
+function Gateway:write(msg)
+    if not self.ws then return false end
+    self.ws:write(msg)
+    return true
+end
+
+function Gateway:IsValid() return not self.stopped end
+function Gateway:isConnected() return self.ready == true end
+
+function Gateway:_fire(name, d)
+    local list = self.hooks[name]
+    if list then
+        local snapshot = {}
+        for i, h in ipairs(list) do snapshot[i] = h end
+        for _, h in ipairs(snapshot) do safeCall(h.fn, d, name) end
+    end
+    -- legacy styles: con.callback[name] = fn and con[name] = fn
+    local legacy = self.callback[name]
+    if type(legacy) == "function" then safeCall(legacy, d, name) end
+    local direct = rawget(self, name)
+    if type(direct) == "function" then safeCall(direct, d, name) end
+    local all = self.hooks["*"]
+    if all and name ~= "*" then
+        local snapshot = {}
+        for i, h in ipairs(all) do snapshot[i] = h end
+        for _, h in ipairs(snapshot) do safeCall(h.fn, d, name) end
+    end
+end
+
+-- AddHook(event, fn) -> id      or      AddHook(event, id, fn) -> id
+-- Several hooks per event are allowed, they run in the order they were added.
+-- An existing hook with the same id is replaced. Event "*" receives everything.
+function Gateway:AddHook(event, a, b)
+    local hid, fn
+    if type(a) == "function" then
+        hookSeq = hookSeq + 1
+        hid, fn = "hook" .. hookSeq, a
+    else
+        hid, fn = a, b
+    end
+    if type(fn) ~= "function" then error("AddHook needs a function", 2) end
+    local list = self.hooks[event]
+    if not list then
+        list = {}
+        self.hooks[event] = list
+    end
+    for _, h in ipairs(list) do
+        if h.id == hid then
+            h.fn = fn
+            return hid
         end
     end
+    list[#list + 1] = { id = hid, fn = fn }
+    return hid
+end
+Gateway.on = Gateway.AddHook
 
-    con:connect()
-    return con
+-- RemoveHook(event, idOrFunction) -> true if something was removed
+function Gateway:RemoveHook(event, idOrFn)
+    local list = self.hooks[event]
+    if not list then return false end
+    local removed = false
+    for i = #list, 1, -1 do
+        if list[i].id == idOrFn or list[i].fn == idOrFn then
+            table.remove(list, i)
+            removed = true
+        end
+    end
+    if #list == 0 then self.hooks[event] = nil end
+    return removed
 end
 
+function Gateway:ClearHooks(event)
+    if event then self.hooks[event] = nil else self.hooks = {} end
+end
 
+local function matches(filter, d)
+    if filter == nil then return true end
+    if type(filter) == "function" then
+        local ok, res = pcall(filter, d)
+        if not ok then
+            warn("WaitFor filter error: " .. tostring(res))
+            return false
+        end
+        return res and true or false
+    end
+    if type(filter) == "table" then
+        if type(d) ~= "table" then return false end
+        for k, v in pairs(filter) do
+            if d[k] ~= v then return false end
+        end
+        return true
+    end
+    return false
+end
+
+-- Wait for the next event that passes `filter` (function(data) -> bool, a table
+-- of fields that have to be equal, or nil). callback(data) is called once, or
+-- callback(nil, "timeout") after `timeout` seconds (default 60).
+-- Inside a coroutine the callback can be left out: WaitFor then yields and
+-- returns data, or nil, "timeout". Returns a handle with :cancel().
+function Gateway:WaitFor(event, filter, timeout, callback)
+    if type(timeout) == "function" and callback == nil then callback, timeout = timeout, nil end
+    timeout = timeout or 60
+    local co
+    if callback == nil then
+        co = coroutine.running()
+        if not co then error("WaitFor needs a callback outside of a coroutine", 2) end
+        callback = function(...) coroutine.resume(co, ...) end
+    end
+    waitSeq = waitSeq + 1
+    local hid, tname, done = "__wait" .. waitSeq, "DisFlipWait_" .. waitSeq, false
+    local self_ = self
+    local function finish(data, err)
+        if done then return end
+        done = true
+        self_:RemoveHook(event, hid)
+        timer.Remove(tname)
+        safeCall(callback, data, err)
+    end
+    self:AddHook(event, hid, function(d)
+        if matches(filter, d) then finish(d) end
+    end)
+    timer.Create(tname, timeout, 1, function() finish(nil, "timeout") end)
+    local handle = {}
+    function handle.cancel()
+        if done then return end
+        done = true
+        self_:RemoveHook(event, hid)
+        timer.Remove(tname)
+    end
+    if co then return coroutine.yield() end
+    return handle
+end
+
+function Gateway:_startHeartbeat()
+    local gen = self.gen
+    local first = self.hbint * disFlip.random()
+    local first_name, name = timerName(self, "HBFirst"), timerName(self, "HB")
+    timer.Create(first_name, first, 1, function()
+        if self.gen ~= gen or not self.ws then return end
+        self:_heartbeatTick()
+        timer.Create(name, self.hbint, 0, function()
+            if self.gen ~= gen or not self.ws then
+                timer.Remove(name)
+                return
+            end
+            self:_heartbeatTick()
+        end)
+    end)
+end
+
+function Gateway:_heartbeatTick()
+    if not self.hbAcked then
+        -- no ACK since the last heartbeat: zombied connection
+        warn("Gateway heartbeat was not acknowledged, reconnecting")
+        self:_drop("heartbeat not acknowledged")
+        return
+    end
+    self.hbAcked = false
+    self.hbSentAt = now()
+    self:send(disFlip.op.heartbeat, self.seq)
+end
+
+function Gateway:_onHello(d)
+    if type(d) ~= "table" or not d.heartbeat_interval then return end
+    self.gotHello = true
+    timer.Remove(timerName(self, "Hello"))
+    self.hbint = d.heartbeat_interval / 1000
+    self:_startHeartbeat()
+
+    if self.sid and self.seq ~= nil then
+        dlog("resuming session " .. tostring(self.sid) .. " at seq " .. tostring(self.seq))
+        self:send(disFlip.op.resume, { token = self.token, session_id = self.sid, seq = self.seq })
+    else
+        self:_clearSession()
+        local ident = {
+            token = self.token,
+            properties = {
+                os = system.IsWindows() and "windows" or "linux",
+                browser = "DisFlip",
+                device = "DisFlip",
+            },
+            large_threshold = 250,
+            intents = self.intents
+        }
+        if self.presence then ident.presence = self.presence end
+        if self.shard then ident.shard = self.shard end
+        self:send(disFlip.op.identify, ident)
+    end
+end
+
+function Gateway:_onChunk(d)
+    local p = d.nonce and self.pendingMembers[d.nonce]
+    if not p then return end
+    for _, m in ipairs(d.members or {}) do p.members[#p.members + 1] = m end
+    if (d.chunk_index or 0) + 1 >= (d.chunk_count or 1) then
+        self.pendingMembers[d.nonce] = nil
+        timer.Remove("DisFlipRGM_" .. d.nonce)
+        safeCall(p.cb, true, p.members)
+    end
+end
+
+function Gateway:_dispatch(name, d)
+    if not name then return end
+    if name == "READY" and type(d) == "table" then
+        self.sid = d.session_id
+        self.resu = d.resume_gateway_url or ""
+        self.user = d.user
+        self.applicationId = d.application and d.application.id or (d.user and d.user.id)
+        self.ready = true
+        self.attempts = 0
+    elseif name == "RESUMED" then
+        self.ready = true
+        self.attempts = 0
+    elseif name == "GUILD_MEMBERS_CHUNK" and type(d) == "table" then
+        self:_onChunk(d)
+    end
+
+    local cache = self.cache
+    local removal = name:find("_DELETE$") or name:find("_REMOVE$")
+    if cache and not removal then cache:handle(name, d) end
+    self:_fire(name, d)
+    if cache and removal then cache:handle(name, d) end
+end
+
+function Gateway:_onMessage(msg)
+    local data = json.decode(msg)
+    if type(data) ~= "table" or data.op == nil then return end
+    local opc = tonumber(data.op)
+    local op = disFlip.op
+
+    if opc == op.dispatch then
+        if data.s then self.seq = data.s end
+        self:_dispatch(data.t, data.d)
+    elseif opc == op.heartbeat then
+        -- the server asks for a heartbeat right now
+        self:send(op.heartbeat, self.seq)
+    elseif opc == op.heartbeatAck then
+        self.hbAcked = true
+        if self.hbSentAt then self.latency = now() - self.hbSentAt end
+    elseif opc == op.hello then
+        self:_onHello(data.d)
+    elseif opc == op.reconnect then
+        dlog("gateway asked to reconnect")
+        self:_drop("reconnect requested by Discord")
+    elseif opc == op.invalidSession then
+        local resumable = data.d == true
+        dlog("invalid session, resumable: " .. tostring(resumable))
+        if not resumable then self:_clearSession() end
+        -- Discord wants a random pause of one to five seconds
+        self:_drop("invalid session", nil, 1 + 4 * disFlip.random())
+    end
+end
+
+-- The connection is gone (we dropped it or Discord did). Decide what happens next.
+function Gateway:_lost(code, reason, delay)
+    self:_stopTimers()
+    self.ready = false
+    self.ws = nil
+    self.gen = self.gen + 1 -- late callbacks of the old socket are ignored from now on
+    code = tonumber(code)
+    if code and NO_RESUME_CLOSE[code] then self:_clearSession() end
+    local fatal = code and FATAL_CLOSE[code]
+    local reconnect = not self.stopped and not fatal
+    dlog("disconnected: " .. tostring(code) .. " " .. tostring(reason))
+    self:_fire("GATEWAY_DISCONNECT", { code = code, reason = reason, willReconnect = reconnect })
+    if fatal then
+        self.stopped = true
+        warn("Gateway closed (" .. tostring(code) .. "): " .. fatal)
+        self:_fire("GATEWAY_FATAL", { code = code, reason = fatal })
+    elseif reconnect then
+        self:_scheduleReconnect(delay)
+    end
+end
+
+function Gateway:_scheduleReconnect(delay)
+    if self.stopped then return end
+    if not delay then
+        delay = disFlip.gatewayBackoff(self.attempts)
+        self.attempts = self.attempts + 1
+    end
+    dlog("reconnecting in " .. string.format("%.1f", delay) .. "s")
+    local name = timerName(self, "Reconnect")
+    timer.Create(name, delay, 1, function()
+        if self.stopped then return end
+        self:connect()
+    end)
+end
+
+-- Throw the current socket away and reconnect (resuming if the session is known)
+function Gateway:_drop(reason, code, delay)
+    local ws = self.ws
+    if ws then
+        -- closeNow: the close handshake of close() would send code 1000 and end the session
+        local fn = ws.closeNow or ws.close
+        pcall(fn, ws)
+    end
+    self:_lost(code, reason, delay)
+end
+
+function Gateway:connect()
+    if self.stopped then return end
+    self:_stopTimers()
+    timer.Remove(timerName(self, "Reconnect"))
+    self.gen = self.gen + 1
+    local gen = self.gen
+    local url = self.url
+    if self.sid and self.resu ~= "" then
+        url = self.resu
+        if not url:find("?", 1, true) then url = url:gsub("/*$", "") .. "/?v=10&encoding=json" end
+    end
+
+    local ws = GWSockets.createWebSocket(url)
+    self.ws = ws
+    self.hbAcked = true
+    self.gotHello = false
+    self.hbSentAt = nil
+    ws:setHeader("User-Agent", userAgent)
+
+    local gw = self
+    local function current() return gw.ws == ws and gw.gen == gen and not gw.stopped end
+
+    function ws:onConnected()
+        if current() then dlog("connected to the gateway") end
+    end
+    function ws:onMessage(msg)
+        if current() then gw:_onMessage(msg) end
+    end
+    function ws:onError(err)
+        if gw.ws == ws then dlog("socket error: " .. tostring(err)) end
+    end
+    function ws:onDisconnected(code, reason)
+        if gw.ws == ws and gw.gen == gen then gw:_lost(code, reason) end
+    end
+
+    timer.Create(timerName(self, "Hello"), disFlip.helloTimeout, 1, function()
+        if gw.gen == gen and gw.ws == ws and not gw.gotHello then
+            gw:_drop("no HELLO received")
+        end
+    end)
+
+    if ws.open then ws:open() else ws:connect() end
+end
+
+-- Stop for good: closes the connection (the bot goes offline), no reconnect
+function Gateway:close()
+    local ws = self.ws
+    self.stopped = true
+    self:_stopTimers()
+    timer.Remove(timerName(self, "Reconnect"))
+    self.ready = false
+    self.ws = nil
+    self.gen = self.gen + 1
+    if ws then pcall(ws.close, ws) end
+    self:_fire("GATEWAY_DISCONNECT", { reason = "closed", willReconnect = false })
+end
+
+-- Presence (op 3). status: online | idle | dnd | invisible | offline.
+-- activities: a string (Playing <text>), an activity table, a list of them, or nil.
+function Gateway:setPresence(status, activities, opts)
+    opts = opts or {}
+    if type(activities) == "string" then
+        activities = { disFlip.activity(activities) }
+    elseif type(activities) == "table" and activities[1] == nil and next(activities) ~= nil then
+        activities = { activities }
+    end
+    local p = {
+        since = opts.since or NULL,
+        activities = json.array(activities or {}),
+        status = status or "online",
+        afk = opts.afk and true or false
+    }
+    self.presence = p -- also used when the bot has to identify again
+    return self:send(disFlip.op.presenceUpdate, p)
+end
+
+-- Request members of a guild (op 8). Needs the GUILD_MEMBERS intent.
+-- opts: query (name prefix), limit (0 = all), user_ids = { ... }, presences, timeout
+-- callback(success, members) is called after the last GUILD_MEMBERS_CHUNK.
+function Gateway:requestGuildMembers(guild, opts, callback)
+    if type(opts) == "function" then callback, opts = opts, nil end
+    opts = opts or {}
+    nonceSeq = nonceSeq + 1
+    local nonce = "df" .. self.id .. "x" .. nonceSeq
+    local d = { guild_id = tostring(guild), nonce = nonce }
+    if opts.user_ids then
+        local ids = {}
+        for i, u in ipairs(opts.user_ids) do ids[i] = tostring(u) end
+        d.user_ids = json.array(ids)
+    else
+        d.query = opts.query or ""
+        d.limit = opts.limit or 0
+    end
+    if opts.presences then d.presences = true end
+
+    if callback then
+        self.pendingMembers[nonce] = { members = {}, cb = callback }
+        timer.Create("DisFlipRGM_" .. nonce, opts.timeout or 30, 1, function()
+            local p = self.pendingMembers[nonce]
+            self.pendingMembers[nonce] = nil
+            if p then safeCall(p.cb, false, p.members, "timeout") end
+        end)
+    end
+    local sent = self:send(disFlip.op.requestGuildMembers, d)
+    if not sent and callback then
+        self.pendingMembers[nonce] = nil
+        timer.Remove("DisFlipRGM_" .. nonce)
+        safeCall(callback, false, {}, "not connected")
+    end
+    return sent, nonce
+end
+
+-- Start the gateway connection.
+--   token    bot token (with or without the "Bot " prefix)
+--   ints     intents mask, default disFlip.intents.ALL
+--   opts     { cache = true, presence = {...}, shard = {id, count}, url = "wss://..." }
+-- Returns a gateway object (stable across reconnects). The old style still works:
+--   con["MESSAGE_CREATE"] = function(data) end   and   con.callback.MESSAGE_CREATE = fn
+function disFlip.startGateway(token, ints, opts)
+    if not hasGateway then
+        warn("gwsockets.dll not found, can't start the gateway")
+        return nil
+    end
+    opts = opts or {}
+    gatewaySeq = gatewaySeq + 1
+    local gw = setmetatable({
+        id = gatewaySeq,
+        token = bareToken(token),
+        intents = ints or disFlip.intents.ALL,
+        url = opts.url or wss,
+        hbint = 0,
+        resu = "",
+        callback = {},
+        hooks = {},
+        pendingMembers = {},
+        attempts = 0,
+        gen = 0,
+        shard = opts.shard,
+        presence = opts.presence
+    }, Gateway)
+    if opts.cache then gw.cache = disFlip.createCache() end
+    gw:connect()
+    return gw
+end
+
+disFlip.Gateway = Gateway
+
+-- @@INTERACTIONS@@
 
 _G.disFlip = disFlip
