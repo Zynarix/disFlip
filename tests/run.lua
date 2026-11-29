@@ -85,19 +85,21 @@ local currentSuite = ""
 function T.suite(name) currentSuite = name end
 function T.test(name, fn) tests[#tests + 1] = { name = currentSuite .. " :: " .. name, fn = fn } end
 
+-- Every file listed here must exist: a missing or misnamed suite is a failure,
+-- it is never skipped silently. (Cache tests live in test_gateway, utility tests
+-- in test_json / test_rest.)
 local suites = {
     "test_smoke",
     "test_json",
     "test_request",
     "test_rest",
-    "test_utils",
     "test_gateway",
     "test_interactions",
-    "test_cache",
     "test_bot",
     "test_compat",
 }
 
+local missing = {}
 for _, name in ipairs(suites) do
     local path = dir .. "/" .. name .. ".lua"
     local f = io.open(path, "r")
@@ -105,12 +107,18 @@ for _, name in ipairs(suites) do
         f:close()
         local chunk = assert(loadfile(path))
         chunk(T)
+    else
+        missing[#missing + 1] = path
     end
 end
 
 local passed, failed = 0, 0
 local realPrint = mock.realPrint or print
-realPrint = realPrint
+
+for _, path in ipairs(missing) do
+    failed = failed + 1
+    realPrint("FAIL  missing test suite file: " .. path)
+end
 
 for _, t in ipairs(tests) do
     mock.reset()

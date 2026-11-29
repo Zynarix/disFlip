@@ -64,8 +64,6 @@ local function safeCall(fn, ...)
     return ok
 end
 
-disFlip._safeCall = safeCall
-disFlip._now = now
 
 local function copy(t)
     local out = {}
@@ -258,7 +256,6 @@ local function bareToken(token)
     return (tostring(token):gsub("^Bot ", ""))
 end
 
-disFlip._bareToken = bareToken
 
 ----------------------------------------------------------------------
 -- Request layer: unified callbacks, 429 handling, per-bucket queue
@@ -623,7 +620,6 @@ local function call(token, method, path, body, callback, extra)
     disFlip.request(token, opts, callback)
 end
 
-disFlip._call = call
 
 -- Builds a request callback for the legacy functions: failures are printed
 -- (as before) unless a callback is there to take them.
@@ -645,7 +641,6 @@ local function chain(label, callback)
     end
 end
 
-disFlip._chain = chain
 
 ----------------------------------------------------------------------
 -- Legacy API (signatures kept; an optional trailing callback was added)
@@ -1152,7 +1147,6 @@ local function toPayload(p)
     return out
 end
 
-disFlip._toPayload = toPayload
 
 -- Optional-argument helper: (reason?, callback?)
 local function reasonCb(a, b)
